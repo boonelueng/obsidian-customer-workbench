@@ -1,0 +1,10 @@
+.cw {overflow:auto;color:var(--text-normal);background:var(--background-primary)}
+.cw .cw-bar {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}
+.cw .cw-grid {display:grid;grid-template-columns:minmax(210px,32%) minmax(300px,1fr);gap:18px}
+.cw .cw-grid>div {max-height:60vh;overflow:auto;overflow-wrap:anywhere}
+.cw .cw-grid button {max-width:100%;white-space:normal;height:auto;padding:8px;margin:3px;overflow-wrap:anywhere}
+.cw .cw-grid>div:first-child>div>button {display:block;width:95%;justify-content:flex-start}
+.cw .cw-line {padding:12px;white-space:pre-wrap;border-bottom:1px solid var(--background-modifier-border)}
+.cw .cw-line strong,.cw p {font-size:var(--font-ui-small);color:var(--text-muted)}
+.cw .cw-focus {background:var(--text-highlight-bg);border-left:4px solid var(--interactive-accent)}
+.cw pre {overflow:auto;padding:12px;background:var(--background-secondary)}

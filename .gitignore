@@ -1,0 +1,8 @@
+node_modules/
+*.zip
+开发交接.md
+*.csv
+*.jsonl
+*.db
+*.sqlite
+.env
