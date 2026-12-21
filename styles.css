@@ -8,3 +8,12 @@
 .cw .cw-line strong,.cw p {font-size:var(--font-ui-small);color:var(--text-muted)}
 .cw .cw-focus {background:var(--text-highlight-bg);border-left:4px solid var(--interactive-accent)}
 .cw pre {overflow:auto;padding:12px;background:var(--background-secondary)}
+.cw {container-type:inline-size}
+.cw .cw-card,.cw .cw-report {background:var(--background-secondary);padding:14px;border-radius:10px;margin:12px 0;overflow:auto}
+.cw .cw-report {max-height:34vh}
+.cw .cw-report h4 {margin:10px 0;color:var(--text-accent)}
+.cw .cw-report table {border-collapse:collapse;width:100%;margin:8px 0;font-variant-numeric:tabular-nums}
+.cw .cw-report th,.cw .cw-report td {padding:6px 10px;text-align:left;white-space:nowrap;border-bottom:1px solid var(--background-modifier-border)}
+.cw .cw-report th {background:var(--background-primary)}
+.cw input,.cw textarea {max-width:100%}
+@container (max-width:560px){.cw .cw-grid{grid-template-columns:1fr}.cw .cw-grid>div:first-child{max-height:30vh}}

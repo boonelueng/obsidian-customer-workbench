@@ -8,13 +8,53 @@ async function activate(ws){
  }
  await ws.revealLeaf(leaf)
 }
+function calendarDay(date){
+ return [date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-')
+}
+function period(date,unit){
+ const y=date.getFullYear(),m=date.getMonth(),monday=date.getDate()-(date.getDay()+6)%7
+ const dates=unit==='周'?[new Date(y,m,monday),new Date(y,m,monday+6)]:[new Date(y,m,1),new Date(y,m+1,0)]
+ return dates.map(calendarDay)
+}
+function reportTitle(from,to){
+ if(from&&to){
+  for(const unit of ['周','月']){
+   const [start,end]=period(new Date(from+'T12:00:00'),unit)
+   if(from===start&&to===end)return '客服绩效'+unit+'报'
+  }
+ }
+ return '客服绩效统计'
+}
 function report(job,shop,from,to){
  const safe=s=>s.replace(/[^\p{L}\p{N} ._-]/gu,'·')
- return ['# 客服绩效统计','',safe(shop)+' · '+(from||'最早')+' 至 '+(to||'最新'),
+ const ranked=[...job.scores].sort((a,b)=>(b.score??-1)-(a.score??-1)||a.name.localeCompare(b.name,'zh-CN'))
+ let rank=0
+ const standings=ranked.map((s,i)=>{
+  if(!i||s.score!==ranked[i-1].score)rank=i+1
+  return '| '+[s.score==null?'—':rank,safe(s.name||'未归属'),s.sessions,s.average??'—',s.rate==null?'—':s.rate+'%',s.confirmed,s.score??'—'].join(' | ')+' |'
+ })
+ const days=new Map()
+ const dayOf=r=>calendarDay(new Date(r.stamp??r.time))
+ for(const r of job.records){
+  const day=dayOf(r)
+  if(!days.has(day))days.set(day,{messages:0,alerts:0,confirmed:0,pending:0})
+  days.get(day).messages++
+ }
+ job.findings.forEach((f,i)=>{
+  const row=days.get(dayOf(job.records[f.recordIndex]))
+  const decision=job.reviews[job.reviewIds[i]].decision
+  row.alerts++
+  if(decision==='confirmed')row.confirmed++
+  else if(decision!=='dismissed')row.pending++
+ })
+ return ['# '+reportTitle(from,to),'',safe(shop)+' · '+(from||'最早')+' 至 '+(to||'最新'),
   '',job.records.length+' 条消息 · '+job.checkedSessions+' 个会话 · '+job.findings.length+' 项提示',
-  '', '| 客服 | 会话 | 平均回复秒数 | 超时率 | 已确认 | 得分 |','|---|---:|---:|---:|---:|---:|',
-  ...job.scores.map(s=>'| '+[safe(s.name||'未归属'),s.sessions,s.average??'—',s.rate==null?'—':s.rate+'%',s.confirmed,s.score??'—'].join(' | ')+' |'),
-  '','仅人工确认且可计分的问题扣分。按所选期间内的消息计算，边界会话可能不完整。'].join('\n')
+  '','## 绩效排行榜','', '| 名次 | 客服 | 会话 | 平均回复秒数 | 超时率 | 已确认 | 得分 |','|---:|---|---:|---:|---:|---:|---:|',
+  ...standings,'','仅人工确认且可计分的问题扣分。按所选期间内的消息计算，边界会话可能不完整。',
+  '','## 质检趋势','', '按本机日期统计有消息的天数，提示按证据日期归属。','',
+  '| 日期 | 消息 | 提示 | 确认 | 待复核 |','|---|---:|---:|---:|---:|',
+  ...Array.from(days,([day,d])=>'| '+[day,d.messages,d.alerts,d.confirmed,d.pending].join(' | ')+' |')
+ ].join('\n')
 }
 function button(parent,label,action){
  const b=parent.createEl('button',{text:label})
@@ -66,13 +106,24 @@ class Desk extends ItemView{
    }catch(e){return new Notice(e.message.startsWith('请检查')?e.message:'导入失败，请检查格式和本机空间。')}
    await this.draw(fallback.value.trim())
   })
-  button(bar,'客服知识库',async()=>{
-   const vault=this.app.vault,path='客服知识库.md'
-   const note=vault.getAbstractFileByPath(path)||await vault.create(path,'# 客服知识库\n\n## 常见问题\n\n## 标准回复\n\n## 售后流程\n')
-   await this.app.workspace.getLeaf('tab').openFile(note)
-  })
   root.createEl('p',{text:'文件中的店铺优先。聊天仅存本机，知识库与手动生成的报告会写入笔记库，可能同步。'})
+  button(bar,'新增店铺',async()=>{
+   const shop=fallback.value.trim()
+   if(!shop)return new Notice('请先在默认店名框填写店铺')
+   if(!(await this.db.shops()).includes(shop))await this.db.configure(shop,{names:[],words:[]})
+   await this.draw(shop)
+  })
   const shops=await this.db.shops()
+  const tools=root.createDiv()
+  function tool(){
+   tools.empty()
+   const panel=tools.createDiv({cls:'cw-card'})
+   button(panel,'关闭',()=>tools.empty())
+   return panel
+  }
+  button(bar,'客服知识库',()=>knowledgePanel(tool(),this.app))
+  button(bar,'迁移历史记录',()=>migrationPanel(tool(),this.db,shop=>this.draw(shop)))
+  button(bar,'备份与恢复',()=>{tools.empty();archivePanel(tools,shops,this.db,shop=>this.draw(shop))})
   if(!shops.length)return root.createEl('p',{text:'请导入 UTF-8 CSV 或 JSON。需要客户ID、发送方、时间、内容或附件，以及店铺或上方默认店名。'})
   const controls=root.createDiv({cls:'cw-bar'})
   const select=controls.createEl('select',{attr:{'aria-label':'店铺'}})
@@ -80,6 +131,15 @@ class Desk extends ItemView{
   if(shops.includes(current))select.value=current
   const date=label=>controls.createEl('label',{text:label}).createEl('input',{type:'date'})
   const from=date('从'),to=date('至')
+  for(const unit of ['周','月'])button(controls,'查看'+unit+'报',async()=>{
+   const anchor=from.value?new Date(from.value+'T12:00:00'):new Date()
+   const [start,end]=period(anchor,unit)
+   from.value=start
+   to.value=end
+   await refresh()
+   body.querySelector('.cw-review')?.click()
+  }).title='按开始日期所在的'+unit+'统计，留空使用今天'
+  button(controls,'全部日期',()=>{from.value=to.value='';return refresh()})
   const names=controls.createEl('input',{placeholder:'补充客服名，逗号分隔'})
   const words=controls.createEl('input',{placeholder:'敏感词，逗号分隔'})
   const list=input=>input.value.split(/[,，]/).map(s=>s.trim()).filter(Boolean)
@@ -130,9 +190,26 @@ class Desk extends ItemView{
    const stats=()=>report(job,shop,a,b)
    function review(){
     panel.empty()
-    const summary=panel.createEl('pre',{text:stats()})
+    const summary=panel.createDiv({cls:'cw-report'})
+    const renderReport=()=>{
+     summary.empty()
+     let table
+     for(const line of stats().split('\n')){
+      if(!line||line.startsWith('|---'))continue
+      if(line.startsWith('|')){
+       const tag=table?'td':'th'
+       table??=summary.createEl('table')
+       const row=table.createEl('tr')
+       for(const cell of line.slice(1,-1).split('|'))row.createEl(tag,{text:cell.trim()})
+      }else{
+       table=null
+       summary.createEl(line.startsWith('#')?'h4':'div',{text:line.replace(/^#+ /,'')})
+      }
+     }
+    }
+    renderReport()
     button(panel,'生成 Markdown 报告（含店名和客服名）',async()=>{
-     await this.app.vault.create('客服统计-'+Date.now()+'.md',stats())
+     await this.app.vault.create(reportTitle(a,b)+'-'+Date.now()+'.md',stats())
      new Notice('已生成统计报告')
     })
     const grid=panel.createDiv({cls:'cw-grid'})
@@ -154,20 +231,34 @@ class Desk extends ItemView{
        await this.db.review(key,choice.value)
        state.decision=choice.value
        job.scores=scoreStaff(job,job.reviews)
-       summary.textContent=stats()
+       renderReport()
       }catch{choice.value=state.decision||'pending';new Notice('复核未保存')}
       finally{choice.disabled=false}
      }
     })
    }
    button(nav,'客户时间线 · '+clients.size,chats)
-   button(nav,'质检与绩效 · '+job.findings.length,review)
+   button(nav,'质检与绩效 · '+job.findings.length,review).addClass('cw-review')
    chats()
   }
   const refresh=()=>load().catch(()=>body.setText('本机读取或质检失败'))
   button(controls,'应用筛选',refresh)
-  select.onchange=()=>{names.value=words.value='';return refresh()}
-  await refresh()
+  button(controls,'保存本店名单与敏感词',async()=>{
+   await this.db.configure(select.value,{names:list(names),words:list(words)})
+   await refresh()
+   new Notice('本店设置已保存')
+  })
+  select.onchange=async()=>{
+   version++
+   body.empty()
+   const shop=select.value
+   const config=await this.db.config(shop)
+   if(shop!==select.value)return
+   names.value=config.names.join('，')
+   words.value=config.words.join('，')
+   await refresh()
+  }
+  await select.onchange()
  }
 }
 module.exports=class Workbench extends Plugin{

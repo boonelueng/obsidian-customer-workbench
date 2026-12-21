@@ -156,7 +156,7 @@ function qualityCoverage(records, selected, { gapMinutes, signature, staffNames 
   return buildSessions(records, gapMinutes, new Set(staffNames), configs).flatMap((full) => {
     const messages = full.filter(({ record }) => selected.has(record))
     if (!messages.length) return []
-    const key = createHash('sha256').update(signature(full[0].record)).digest('hex')
+    const key = full[0].record.signature
     return [{ key, shop: String(full[0].record.shop ?? '').trim(), messages }]
   })
 }
@@ -232,7 +232,7 @@ function scanOfflineQuality(records, selected, { gapMinutes, words, signature, s
     const triggered = new Set()
     function flag(category, reason, owner, evidence, related, eligible=true, topic='') {
       const messageKeys = [evidence, related].filter(Boolean).map(record =>
-        createHash('sha256').update(signature(record)).digest('hex'))
+        record.signature)
       const identity = JSON.stringify([category,owner,category==='承诺待跟进' ? [messageKeys[0],topic] : null])
       if (triggered.has(identity)) return
       triggered.add(identity)
