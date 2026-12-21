@@ -15,17 +15,27 @@ function browse(db){
    const ids=[]
    const range=IDBKeyRange.bound(after?[shop,after,[]]:[shop],[shop,[]])
    const index=table().index('timeline')
+   const finish=async next=>{
+    const previews=await Promise.all(ids.map(async id=>{
+     const range=IDBKeyRange.bound([shop,id,start],[shop,id,end])
+     const cursor=await read(index.openCursor(range,'prev'))
+     const row=cursor?.value
+     return {id,text:(row?.content||'附件').slice(0,80),stamp:row?.stamp}
+    }))
+    return {ids,next,previews}
+   }
    const q=query?index.openCursor(range):index.openKeyCursor(range)
    return new Promise((resolve,reject)=>{
     q.onerror=()=>reject(q.error)
     q.onsuccess=()=>{
+     if(filter.signal?.aborted)return reject(filter.signal.reason)
      const c=q.result
-     if(!c)return resolve({ids})
+     if(!c)return resolve(finish())
      const [,id,stamp]=c.key
      if(stamp<start)return c.continue([shop,id,start])
      if(stamp<=end){
       if(query&&!id.includes(query)&&!c.value.sender.includes(query)&&!c.value.account.includes(query))return c.continue()
-      if(ids.length===50)return resolve({ids,next:ids.at(-1)})
+      if(ids.length===50)return resolve(finish(ids.at(-1)))
       ids.push(id)
      }
      c.continue([shop,id,[]])
@@ -55,6 +65,7 @@ function browse(db){
     let skip=offset
     q.onerror=()=>reject(q.error)
     q.onsuccess=()=>{
+     if(filter.signal?.aborted)return reject(filter.signal.reason)
      const c=q.result
      if(!c)return resolve()
      if(skip){c.advance(skip);skip=0;return}

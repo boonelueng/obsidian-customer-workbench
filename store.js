@@ -77,12 +77,13 @@ async function openStore(id){
    const configured=await read(table("settings").getAllKeys())
    return new Promise((resolve,reject)=>{
     const names=[]
-    const q=db.transaction('messages').objectStore('messages').index('shop').openKeyCursor(null,'nextunique')
+    const q=db.transaction('messages').objectStore('messages').index('timeline').openKeyCursor()
     q.onerror=()=>reject(q.error)
     q.onsuccess=()=>{
      if(!q.result)return resolve([...new Set(names.concat(configured))].sort())
-     names.push(q.result.key)
-     q.result.continue()
+     const shop=q.result.key[0]
+     names.push(shop)
+     q.result.continue([shop,[]])
     }
    })
   },

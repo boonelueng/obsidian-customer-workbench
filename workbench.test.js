@@ -124,6 +124,8 @@ test('客户分页、同秒时间线分页、证据定位与索引健康',async(
  const filter={shop:'甲'}
  const first=await db.customers(filter)
  assert.equal(first.ids.length,50)
+ assert.equal(first.previews[0].text,'119')
+ assert.equal(first.previews[0].id,'a')
  assert.equal((await db.customers(filter,first.next)).ids.length,11)
  assert.equal((await db.customers({...filter,from:'2026-01-03'})).ids.length,0)
  assert.deepEqual((await db.customers({...filter,query:'b58'})).ids,['b58'])
@@ -132,4 +134,11 @@ test('客户分页、同秒时间线分页、证据定位与索引健康',async(
  assert.equal(page.items[0].content,'50')
  assert.equal((await db.timeline(filter,'a',0,page.items[4])).offset,50)
  assert.deepEqual(await db.health(),{messages:180,healthy:true})
+})
+test('时间线角色沿用质检规则，消息卡片和身份不明确的消息单独标记',()=>{
+ const {speaker}=require('./main')
+ const names=new Set(['小王'])
+ for(const [sender,type,expected] of [['客户1','','客户'],['小王','','客服'],['用户A','','身份未明'],['机器人','','系统 / 自动'],['客服1','消息卡片','消息卡片']]){
+  assert.equal(speaker({sender,type},names).label,expected)
+ }
 })

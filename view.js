@@ -1,4 +1,4 @@
-const {Plugin,ItemView,Notice}=require('obsidian')
+const {Plugin,ItemView,Notice,setIcon}=require('obsidian')
 const TYPE='customer-workbench'
 async function activate(ws){
  let leaf=ws.getLeavesOfType(TYPE)[0]
@@ -60,9 +60,10 @@ function report(job,shop,from,to){
 function button(parent,label,action){
  const b=parent.createEl('button',{text:label})
  b.onclick=async()=>{
-  b.disabled=true
+  if(b.getAttribute('aria-busy')==='true')return
+  b.setAttribute('aria-busy','true')
   try{await action()}catch{new Notice('操作失败，请检查文件、可用空间及笔记库权限。')}
-  finally{b.disabled=false}
+  finally{b.removeAttribute('aria-busy')}
  }
  return b
 }
@@ -90,18 +91,90 @@ class Desk extends ItemView{
    this.contentEl.setText('无法打开数据库。请关闭其他工作台窗口并检查磁盘空间后重试。')
    return
   }
+  this.registerDomEvent(this.contentEl.ownerDocument,'visibilitychange',()=>this.snapshot?.())
   await this.draw()
  }
- async onClose(){this.db?.close()}
+ async onClose(){this.persist?.();this.db?.close()}
  async draw(current){
+  this.persist?.()
   const root=this.contentEl
   root.empty()
   root.addClass('cw')
-  root.createEl('h2',{text:this.getDisplayText()})
-  const bar=root.createDiv({cls:'cw-bar'})
+  const key='cw-view:'+createHash('sha256').update(this.app.vault.adapter.getBasePath()).digest('hex')
+  let state={},timer
+  try{state=JSON.parse(localStorage.getItem(key))||{}}catch{}
+  if(current&&state.shop!==current)state={}
+  let active=true
+  const save=()=>{clearTimeout(timer);try{localStorage.setItem(key,JSON.stringify(state))}catch{}}
+  const capture=()=>{
+   const thread=root.querySelector('.cw-chat .cw-thread')
+   const list=root.querySelector('.cw-list')
+   if(thread?.clientHeight)state.scroll=thread.scrollTop
+   if(list?.clientHeight)state.listTop=list.scrollTop
+  }
+  this.snapshot=()=>{if(active){capture();save()}}
+
+  this.persist=()=>{capture();active=false;save()}
+  const remember=patch=>{if(active){Object.assign(state,patch);clearTimeout(timer);timer=setTimeout(save,180)}}
+  const shops=await this.db.shops()
+  if(!active)return
+  const shell=root.createDiv({cls:'cw-shell'})
+  const rail=shell.createEl('nav',{cls:'cw-rail',attr:{'aria-label':'工作台导航'}})
+  const brand=rail.createDiv({cls:'cw-brand'})
+  setIcon(brand.createSpan(),'messages-square')
+  brand.createEl('strong',{text:'客服工作台'})
+  const select=rail.createEl('select',{attr:{'aria-label':'店铺'}})
+  shops.forEach(s=>select.createEl('option',{text:s,value:s}))
+  if(shops.includes(current||state.shop))select.value=current||state.shop
+  else state={}
+  select.hidden=!shops.length
+  const main=shell.createDiv({cls:'cw-main'})
+  const controls=main.createDiv({cls:'cw-bar cw-filters'})
+  const body=main.createDiv({cls:'cw-body'})
+  const library=main.createDiv({cls:'cw-paper'})
+  const settings=main.createDiv({cls:'cw-paper'})
+  const nav=rail.createDiv({cls:'cw-menu'})
+  let version=0,libraryReady=false
+  const tabs=new Map()
+  nav.onkeydown=e=>{
+   const buttons=[...nav.querySelectorAll('button')]
+   const i=buttons.indexOf(e.target)
+   const step={ArrowLeft:-1,ArrowRight:1,ArrowUp:-1,ArrowDown:1}[e.key]
+   if(i<0||!step)return
+   e.preventDefault()
+   buttons[(i+step+buttons.length)%buttons.length].focus()
+  }
+  function tab(id,label,icon,action){
+   const b=button(nav,'',()=>go(id))
+   setIcon(b.createSpan(),icon)
+   b.createSpan({text:label})
+   b.title=label
+   b.setAttribute('aria-label',label)
+   tabs.set(id,{b,action})
+   return b
+  }
+  async function go(id){
+   if(state.tab==='chat')capture()
+   if(!tabs.has(id))id=tabs.has('chat')?'chat':'settings'
+   for(const [k,t] of tabs)t.b.setAttribute('aria-pressed',String(k===id))
+   const reading=id==='chat'||id==='review'
+   body.hidden=controls.hidden=!reading
+   settings.hidden=id!=='settings'
+   library.hidden=id!=='knowledge'
+   remember({tab:id})
+   await tabs.get(id).action()
+  }
+  tab('knowledge','知识库','book-open',async()=>{
+   if(!libraryReady){libraryReady=true;await knowledgePanel(library,this.app)}
+   enter(library)
+  })
+  tab('settings','设置','settings',()=>enter(settings))
+  settings.createEl('h2',{text:'设置与数据'})
+  settings.createEl('h3',{text:'店铺与导入'})
+  const bar=settings.createDiv({cls:'cw-bar'})
   const fallback=bar.createEl('input',{placeholder:'缺少店铺列时填写店名'})
   const file=bar.createEl('input',{attr:{type:'file',accept:'.csv,.json','aria-label':'聊天文件'}})
-  const progress=root.createDiv({attr:{role:'status'}})
+  const progress=settings.createDiv({attr:{role:'status'}})
   button(bar,'导入到本机',async()=>{
    const f=file.files[0],shop=fallback.value.trim()
    if(!f?.size)return new Notice('请选择非空的 CSV 或 JSON 文件')
@@ -114,24 +187,25 @@ class Desk extends ItemView{
     new Notice(e.message,10000)
     if(!e.added)return
    }
+   remember({tab:'chat'})
    await this.draw(shop)
   })
-  root.createEl('p',{text:'CSV 分批提交，遇错保留已提交批次，修正后可重试。文件中的店铺优先。聊天仅存本机，知识库与手动生成的报告会写入笔记库，可能同步。'})
+  settings.createEl('p',{text:'CSV 分批提交，遇错保留已提交批次，修正后可重试。文件中的店铺优先。聊天仅存本机，知识库与手动生成的报告会写入笔记库，可能同步。'})
   button(bar,'新增店铺',async()=>{
    const shop=fallback.value.trim()
    if(!shop)return new Notice('请先在默认店名框填写店铺')
    if(!(await this.db.shops()).includes(shop))await this.db.configure(shop,{names:[],words:[]})
+   remember({tab:'chat'})
    await this.draw(shop)
   })
-  const shops=await this.db.shops()
-  const tools=root.createDiv()
+  const tools=settings.createDiv()
   function tool(){
    tools.empty()
    const panel=tools.createDiv({cls:'cw-card'})
    button(panel,'关闭',()=>tools.empty())
    return panel
   }
-  button(bar,'客服知识库',()=>knowledgePanel(tool(),this.app))
+
   button(bar,'存储检查',async()=>{
    const panel=tool()
    const status=panel.createEl('p',{text:'正在检查全部店铺的消息和索引，大库可能需要几分钟，请勿关闭工作台。'})
@@ -142,82 +216,53 @@ class Desk extends ItemView{
     (usage?.quota?' · 当前应用存储估算 '+size(usage.usage)+' / '+size(usage.quota):''))
   })
   button(bar,'备份与恢复',()=>{tools.empty();archivePanel(tools,shops,this.db,shop=>this.draw(shop))})
-  if(!shops.length)return root.createEl('p',{text:'请导入 UTF-8 CSV 或 JSON。需要客户ID、发送方、时间、内容或附件，以及店铺或上方默认店名。'})
-  const controls=root.createDiv({cls:'cw-bar'})
-  const select=controls.createEl('select',{attr:{'aria-label':'店铺'}})
-  shops.forEach(s=>select.createEl('option',{text:s,value:s}))
-  if(shops.includes(current))select.value=current
-  const date=label=>controls.createEl('label',{text:label}).createEl('input',{type:'date'})
+  if(!shops.length)return go(state.tab)
+  const filterBox=controls.createEl('details')
+  filterBox.createEl('summary',{text:'筛选日期'})
+  const dates=filterBox.createDiv({cls:'cw-bar'})
+  const date=label=>dates.createEl('label',{text:label}).createEl('input',{type:'date'})
   const from=date('从'),to=date('至')
+  from.value=state.from||''
+  to.value=state.to||''
   for(const unit of ['周','月'])button(controls,'查看'+unit+'报',async()=>{
    const anchor=from.value?new Date(from.value+'T12:00:00'):new Date()
    const [start,end]=period(anchor,unit)
    from.value=start
    to.value=end
-   await refresh()
-   body.querySelector('.cw-review')?.click()
+   await refresh('review')
   }).title='按开始日期所在的'+unit+'统计，留空使用今天'
-  button(controls,'全部日期',()=>{from.value=to.value='';return refresh()})
-  const names=controls.createEl('input',{placeholder:'补充客服名，逗号分隔'})
-  const words=controls.createEl('input',{placeholder:'敏感词，逗号分隔'})
+  button(dates,'全部日期',()=>{from.value=to.value='';return refresh()})
+  settings.createEl('h3',{text:'本店质检规则'})
+  const rules=settings.createDiv({cls:'cw-bar'})
+  const names=rules.createEl('input',{placeholder:'补充客服名，逗号分隔'})
+  const words=rules.createEl('input',{placeholder:'敏感词，逗号分隔'})
   const list=input=>input.value.split(/[,，]/).map(s=>s.trim()).filter(Boolean)
-  const body=root.createDiv()
-  let version=0
-  const load=async()=>{
+  const load=async(target='chat')=>{
    const token=++version
+   if(state.tab==='chat')capture()
+   for(const k of ['chat','review'])tabs.get(k)?.b.remove()
    body.empty()
    if(from.value&&to.value&&from.value>to.value)return body.setText('开始日期不能晚于结束日期')
    const shop=select.value,a=from.value,b=to.value
    const filter={shop,from:a,to:b}
    const db=this.db
-   const nav=body.createDiv({cls:'cw-bar'})
-   const panel=body.createDiv()
-   let job
-   async function timeline(parent,id,evidence,offset=0){
-    parent.empty()
-    const box=parent.createDiv()
-    const page=await db.timeline(filter,id,offset,evidence)
-    box.createEl('h3',{text:'客户 '+id+' · '+page.total+' 条'})
-    const bar=box.createDiv({cls:'cw-bar'})
-    if(page.offset)button(bar,'上一页',()=>timeline(parent,id,null,page.offset-50))
-    if(page.offset+50<page.total)button(bar,'下一页',()=>timeline(parent,id,null,page.offset+50))
-    for(const r of page.items){
-     const line=box.createDiv({cls:'cw-line'})
-     if(r.signature===evidence?.signature)line.addClass('cw-focus')
-     line.createEl('strong',{text:r.time+' · '+r.sender})
-     line.createDiv({text:r.content+(r.file?'\n附件地址 '+r.file:'')})
-    }
-    if(evidence)box.querySelector('.cw-focus')?.scrollIntoView({block:'nearest'})
-   }
-   async function chats(){
-    panel.empty()
-    const search=panel.createEl('input',{placeholder:'客户 ID、账号或发送方'})
-    const grid=panel.createDiv({cls:'cw-grid'})
-    const left=grid.createDiv(),right=grid.createDiv()
-    let request=0
-    async function show(query,history=[]){
-     const seq=++request
-     left.setText('查询中…')
-     right.empty()
-     const {ids,next}=await db.customers({...filter,query},history.at(-1))
-     if(seq!==request)return
-     left.empty()
-     const bar=left.createDiv({cls:'cw-bar'})
-     if(history.length)button(bar,'上一页',()=>show(query,history.slice(0,-1)))
-     if(next)button(bar,'下一页',()=>show(query,[...history,next]))
-     const list=left.createDiv()
-     for(const id of ids)button(list,id,()=>timeline(right,id))
-     if(ids.length)await timeline(right,ids[0])
-     else left.setText('没有匹配的客户')
-    }
-    const submit=button(panel,'搜索客户',()=>show(search.value.trim()))
-    grid.before(submit)
-    search.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)submit.click()}
-    await show('')
-   }
+   if(state.shop!==shop||state.from!==a||state.to!==b)state={}
+   remember({shop,from:a,to:b})
+   filterBox.open=false
+   filterBox.querySelector('summary').setText(a||b?(a||'最早')+' — '+(b||'今天'):'全部日期')
+   const chat=body.createDiv({cls:'cw-chat'})
+   const panel=body.createDiv({cls:'cw-analysis'})
+   let job,chatReady=false
+   const {chats,timeline}=conversation(db,filter,new Set(list(names)),state,p=>{if(version===token)remember(p)})
    const stats=()=>report(job,shop,a,b)
    function review(){
     panel.empty()
+    const cards=panel.createDiv({cls:'cw-metrics'})
+    for(const [title,value] of [['消息',job.messageCount],['会话',job.checkedSessions],['质检提示',job.findings.length]]){
+     const card=cards.createDiv()
+     card.createSpan({text:title})
+     card.createEl('strong',{text:value.toLocaleString()})
+    }
     panel.createEl('p',{text:'已检查 '+job.messageCount+' 条 · 复用质检结果 '+job.cachedMessages+' 条'})
     const summary=panel.createDiv({cls:'cw-report'})
     const renderReport=()=>{
@@ -242,7 +287,8 @@ class Desk extends ItemView{
      new Notice('已生成统计报告')
     })
     const grid=panel.createDiv({cls:'cw-grid'})
-    const left=grid.createDiv(),right=grid.createDiv()
+    const left=grid.createDiv({cls:'cw-findings'}),right=grid.createDiv({cls:'cw-reader'})
+    right.setText('选择一项提示查看证据')
     pages(left,job.findings,(box,f,i)=>{
      const key=job.reviewIds[i],state=job.reviews[key]
      const line=box.createDiv({cls:'cw-line'})
@@ -253,11 +299,13 @@ class Desk extends ItemView{
      const choice=line.createEl('select',{attr:{'aria-label':'人工复核'}})
      for(const [value,text] of [['pending','待复核'],['confirmed','确认'],['dismissed','排除']])choice.createEl('option',{value,text})
      choice.value=state.decision||'pending'
+     line.dataset.decision=choice.value
      choice.onchange=async()=>{
       choice.disabled=true
       try{
        await this.db.review(key,choice.value)
        state.decision=choice.value
+       line.dataset.decision=choice.value
        job.scores=scoreStaff(job,job.reviews)
        renderReport()
       }catch{choice.value=state.decision||'pending';new Notice('复核未保存')}
@@ -265,8 +313,19 @@ class Desk extends ItemView{
      }
     })
    }
-   button(nav,'客户时间线',chats)
-   button(nav,'质检与绩效',async()=>{
+   tab('chat','聊天记录','message-circle',async()=>{
+    panel.hidden=true
+    chat.hidden=false
+    if(!chatReady){chatReady=true;await chats(chat)}
+    enter(chat)
+   })
+   tab('review','质检与绩效','chart-no-axes-column',async()=>{
+    chat.hidden=true
+    panel.hidden=false
+    if(job){enter(panel);return}
+    if(panel.getAttribute('aria-busy')==='true')return
+    panel.setAttribute('aria-busy','true')
+    try{
     panel.empty()
     const status=panel.createEl('p',{text:'正在准备质检…',attr:{role:'status'}})
     const result=await db.scan(shop,list(names),list(words),a,b,n=>{
@@ -276,30 +335,40 @@ class Desk extends ItemView{
     if(token!==version||!panel.contains(status))return
     job=result
     review()
+    enter(panel)
+    }catch{
+     if(token===version)panel.setText('质检未完成，请重新选择质检与绩效。')
+    }finally{panel.removeAttribute('aria-busy')}
    }).addClass('cw-review')
-   await chats()
+   nav.prepend(tabs.get('chat').b,tabs.get('review').b)
+   await go(target)
   }
-  const refresh=()=>load().catch(()=>body.setText('本机读取或质检失败'))
-  button(controls,'应用筛选',refresh)
-  button(controls,'保存本店名单与敏感词',async()=>{
+  const refresh=(target='chat')=>{if(from.value&&to.value&&from.value>to.value)return new Notice('开始日期不能晚于结束日期');return load(target).catch(()=>body.setText('本机读取或质检失败'))}
+  button(dates,'应用筛选',refresh)
+  button(rules,'保存本店名单与敏感词',async()=>{
    await this.db.configure(select.value,{names:list(names),words:list(words)})
-   await refresh()
+   await refresh('settings')
    new Notice('本店设置已保存')
   })
   select.onchange=async()=>{
    version++
+   capture()
    body.empty()
    const shop=select.value
+   if(state.shop!==shop){from.value='';to.value=''}
    const config=await this.db.config(shop)
    if(shop!==select.value)return
    names.value=config.names.join('，')
    words.value=config.words.join('，')
-   await refresh()
+   await refresh(state.shop===shop?state.tab:'chat')
   }
   await select.onchange()
  }
 }
 module.exports=class Workbench extends Plugin{
+ onunload(){
+  for(const leaf of this.app.workspace.getLeavesOfType(TYPE))leaf.view.snapshot?.()
+ }
  onload(){
   this.registerView(TYPE,leaf=>new Desk(leaf))
   const open=()=>activate(this.app.workspace)
@@ -307,5 +376,5 @@ module.exports=class Workbench extends Plugin{
   this.addCommand({id:'open',name:'打开客服管理工作台',callback:open})
  }
 }
-Object.assign(module.exports,{activate,report,openStore})
+Object.assign(module.exports,{activate,report,openStore,speaker})
 
