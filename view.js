@@ -35,20 +35,21 @@ function report(job,shop,from,to){
  })
  const days=new Map()
  const dayOf=r=>calendarDay(new Date(r.stamp??r.time))
- for(const r of job.records){
+ for(const [day,messages] of job.days??[])days.set(day,{messages,alerts:0,confirmed:0,pending:0})
+ for(const r of job.records??[]){
   const day=dayOf(r)
   if(!days.has(day))days.set(day,{messages:0,alerts:0,confirmed:0,pending:0})
   days.get(day).messages++
  }
  job.findings.forEach((f,i)=>{
-  const row=days.get(dayOf(job.records[f.recordIndex]))
+  const row=days.get(dayOf(f.stamp!=null?f:job.records[f.recordIndex]))
   const decision=job.reviews[job.reviewIds[i]].decision
   row.alerts++
   if(decision==='confirmed')row.confirmed++
   else if(decision!=='dismissed')row.pending++
  })
  return ['# '+reportTitle(from,to),'',safe(shop)+' · '+(from||'最早')+' 至 '+(to||'最新'),
-  '',job.records.length+' 条消息 · '+job.checkedSessions+' 个会话 · '+job.findings.length+' 项提示',
+  '',(job.messageCount??job.records.length)+' 条消息 · '+job.checkedSessions+' 个会话 · '+job.findings.length+' 项提示',
   '','## 绩效排行榜','', '| 名次 | 客服 | 会话 | 平均回复秒数 | 超时率 | 已确认 | 得分 |','|---:|---|---:|---:|---:|---:|---:|',
   ...standings,'','仅人工确认且可计分的问题扣分。按所选期间内的消息计算，边界会话可能不完整。',
   '','## 质检趋势','', '按本机日期统计有消息的天数，提示按证据日期归属。','',
@@ -82,7 +83,13 @@ class Desk extends ItemView{
  getDisplayText(){return '客服管理工作台'}
  getIcon(){return 'messages-square'}
  async onOpen(){
-  this.db=await openStore(this.app.vault.adapter.getBasePath())
+  this.contentEl.setText('打开本机数据中，首次升级需建立索引，请保持窗口打开…')
+  try{
+   this.db=await openStore(this.app.vault.adapter.getBasePath())
+  }catch{
+   this.contentEl.setText('无法打开数据库。请关闭其他工作台窗口并检查磁盘空间后重试。')
+   return
+  }
   await this.draw()
  }
  async onClose(){this.db?.close()}
@@ -94,19 +101,22 @@ class Desk extends ItemView{
   const bar=root.createDiv({cls:'cw-bar'})
   const fallback=bar.createEl('input',{placeholder:'缺少店铺列时填写店名'})
   const file=bar.createEl('input',{attr:{type:'file',accept:'.csv,.json','aria-label':'聊天文件'}})
+  const progress=root.createDiv({attr:{role:'status'}})
   button(bar,'导入到本机',async()=>{
-   const f=file.files[0]
-   if(!f||!f.size||f.size>16*1024*1024)return new Notice('请选择非空 UTF-8 CSV 或 JSON，单次最多 16 MiB。')
-   let text
-   try{text=new TextDecoder('utf-8',{fatal:true}).decode(await f.arrayBuffer())}
-   catch{return new Notice('读取失败，请使用 UTF-8 文件。')}
+   const f=file.files[0],shop=fallback.value.trim()
+   if(!f?.size)return new Notice('请选择非空的 CSV 或 JSON 文件')
+   progress.setText('正在读取文件…')
    try{
-    const n=await this.db.import(text,fallback.value)
+    const n=await importFile(this.db,f,shop,added=>progress.setText('本次已新增 '+added+' 条消息'))
     new Notice('新增 '+n+' 条，重复记录已跳过')
-   }catch(e){return new Notice(e.message.startsWith('请检查')?e.message:'导入失败，请检查格式和本机空间。')}
-   await this.draw(fallback.value.trim())
+   }catch(e){
+    progress.setText(e.message)
+    new Notice(e.message,10000)
+    if(!e.added)return
+   }
+   await this.draw(shop)
   })
-  root.createEl('p',{text:'文件中的店铺优先。聊天仅存本机，知识库与手动生成的报告会写入笔记库，可能同步。'})
+  root.createEl('p',{text:'CSV 分批提交，遇错保留已提交批次，修正后可重试。文件中的店铺优先。聊天仅存本机，知识库与手动生成的报告会写入笔记库，可能同步。'})
   button(bar,'新增店铺',async()=>{
    const shop=fallback.value.trim()
    if(!shop)return new Notice('请先在默认店名框填写店铺')
@@ -122,7 +132,15 @@ class Desk extends ItemView{
    return panel
   }
   button(bar,'客服知识库',()=>knowledgePanel(tool(),this.app))
-  button(bar,'迁移历史记录',()=>migrationPanel(tool(),this.db,shop=>this.draw(shop)))
+  button(bar,'存储检查',async()=>{
+   const panel=tool()
+   const status=panel.createEl('p',{text:'正在检查全部店铺的消息和索引，大库可能需要几分钟，请勿关闭工作台。'})
+   const {messages,healthy}=await this.db.health()
+   const usage=await navigator.storage?.estimate?.()
+   const size=n=>(n/1048576).toFixed(1)+' MiB'
+   status.setText(messages.toLocaleString()+' 条消息 · '+(healthy?'五项索引数量一致':'索引数量异常，请先备份并检查')+
+    (usage?.quota?' · 当前应用存储估算 '+size(usage.usage)+' / '+size(usage.quota):''))
+  })
   button(bar,'备份与恢复',()=>{tools.empty();archivePanel(tools,shops,this.db,shop=>this.draw(shop))})
   if(!shops.length)return root.createEl('p',{text:'请导入 UTF-8 CSV 或 JSON。需要客户ID、发送方、时间、内容或附件，以及店铺或上方默认店名。'})
   const controls=root.createDiv({cls:'cw-bar'})
@@ -150,46 +168,57 @@ class Desk extends ItemView{
    body.empty()
    if(from.value&&to.value&&from.value>to.value)return body.setText('开始日期不能晚于结束日期')
    const shop=select.value,a=from.value,b=to.value
-   body.setText('正在读取本机记录…')
-   const job=await this.db.inspect(shop,list(names),list(words),a,b)
-   if(token!==version)return
-   body.empty()
+   const filter={shop,from:a,to:b}
+   const db=this.db
    const nav=body.createDiv({cls:'cw-bar'})
    const panel=body.createDiv()
-   const clients=new Map()
-   for(const r of job.records){
-    if(!clients.has(r.consumerId))clients.set(r.consumerId,[])
-    clients.get(r.consumerId).push(r)
-   }
-   function timeline(parent,id,evidence){
+   let job
+   async function timeline(parent,id,evidence,offset=0){
     parent.empty()
-    const rows=clients.get(id)
-    parent.createEl('h3',{text:'客户 '+id})
-    pages(parent,rows,(box,r)=>{
+    const box=parent.createDiv()
+    const page=await db.timeline(filter,id,offset,evidence)
+    box.createEl('h3',{text:'客户 '+id+' · '+page.total+' 条'})
+    const bar=box.createDiv({cls:'cw-bar'})
+    if(page.offset)button(bar,'上一页',()=>timeline(parent,id,null,page.offset-50))
+    if(page.offset+50<page.total)button(bar,'下一页',()=>timeline(parent,id,null,page.offset+50))
+    for(const r of page.items){
      const line=box.createDiv({cls:'cw-line'})
-     if(r===evidence)line.addClass('cw-focus')
+     if(r.signature===evidence?.signature)line.addClass('cw-focus')
      line.createEl('strong',{text:r.time+' · '+r.sender})
      line.createDiv({text:r.content+(r.file?'\n附件地址 '+r.file:'')})
-    },evidence?Math.floor(rows.indexOf(evidence)/50)*50:0)
-    if(evidence)parent.querySelector('.cw-focus')?.scrollIntoView({block:'nearest'})
+    }
+    if(evidence)box.querySelector('.cw-focus')?.scrollIntoView({block:'nearest'})
    }
-   function chats(){
+   async function chats(){
     panel.empty()
-    const search=panel.createEl('input',{placeholder:'搜索客户或发送方'})
+    const search=panel.createEl('input',{placeholder:'客户 ID、账号或发送方'})
     const grid=panel.createDiv({cls:'cw-grid'})
     const left=grid.createDiv(),right=grid.createDiv()
-    search.oninput=()=>{
-     left.empty()
+    let request=0
+    async function show(query,history=[]){
+     const seq=++request
+     left.setText('查询中…')
      right.empty()
-     const ids=[...clients.keys()].filter(id=>id.includes(search.value)||clients.get(id).some(r=>r.sender.includes(search.value)||r.account.includes(search.value)))
-     pages(left,ids,(box,id)=>button(box,id+' · '+clients.get(id).length,()=>timeline(right,id)))
-     if(ids.length)timeline(right,ids[0])
+     const {ids,next}=await db.customers({...filter,query},history.at(-1))
+     if(seq!==request)return
+     left.empty()
+     const bar=left.createDiv({cls:'cw-bar'})
+     if(history.length)button(bar,'上一页',()=>show(query,history.slice(0,-1)))
+     if(next)button(bar,'下一页',()=>show(query,[...history,next]))
+     const list=left.createDiv()
+     for(const id of ids)button(list,id,()=>timeline(right,id))
+     if(ids.length)await timeline(right,ids[0])
+     else left.setText('没有匹配的客户')
     }
-    search.oninput()
+    const submit=button(panel,'搜索客户',()=>show(search.value.trim()))
+    grid.before(submit)
+    search.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)submit.click()}
+    await show('')
    }
    const stats=()=>report(job,shop,a,b)
    function review(){
     panel.empty()
+    panel.createEl('p',{text:'已检查 '+job.messageCount+' 条 · 复用质检结果 '+job.cachedMessages+' 条'})
     const summary=panel.createDiv({cls:'cw-report'})
     const renderReport=()=>{
      summary.empty()
@@ -219,8 +248,7 @@ class Desk extends ItemView{
      const line=box.createDiv({cls:'cw-line'})
      line.createDiv({text:f.issue})
      button(line,'证据',()=>{
-      const r=job.records[f.recordIndex]
-      timeline(right,r.consumerId,r)
+      return timeline(right,f.consumerId,f)
      })
      const choice=line.createEl('select',{attr:{'aria-label':'人工复核'}})
      for(const [value,text] of [['pending','待复核'],['confirmed','确认'],['dismissed','排除']])choice.createEl('option',{value,text})
@@ -237,9 +265,19 @@ class Desk extends ItemView{
      }
     })
    }
-   button(nav,'客户时间线 · '+clients.size,chats)
-   button(nav,'质检与绩效 · '+job.findings.length,review).addClass('cw-review')
-   chats()
+   button(nav,'客户时间线',chats)
+   button(nav,'质检与绩效',async()=>{
+    panel.empty()
+    const status=panel.createEl('p',{text:'正在准备质检…',attr:{role:'status'}})
+    const result=await db.scan(shop,list(names),list(words),a,b,n=>{
+     if(token!==version||!panel.contains(status))throw Error('已切换视图')
+     status.setText('质检中 · 已处理 '+n+' 条消息')
+    })
+    if(token!==version||!panel.contains(status))return
+    job=result
+    review()
+   }).addClass('cw-review')
+   await chats()
   }
   const refresh=()=>load().catch(()=>body.setText('本机读取或质检失败'))
   button(controls,'应用筛选',refresh)

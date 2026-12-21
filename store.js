@@ -1,9 +1,11 @@
 async function openStore(id){
- const req=indexedDB.open('customer-workbench:'+id,3)
+ const req=indexedDB.open('customer-workbench:'+id,4)
  req.onupgradeneeded=()=>{
   if(!req.result.objectStoreNames.contains('settings'))req.result.createObjectStore('settings')
   if(req.result.objectStoreNames.contains('messages')){
    const old=req.transaction.objectStore('messages')
+   old.createIndex('timeline',['shop','consumerId','stamp'])
+   if(old.indexNames.contains('period'))return
    old.createIndex('period',['shop','stamp'])
    const q=old.openCursor()
    q.onsuccess=()=>{
@@ -16,6 +18,7 @@ async function openStore(id){
   }
   req.result.createObjectStore('reviews')
   const messages=req.result.createObjectStore('messages',{autoIncrement:true})
+  messages.createIndex('timeline',['shop','consumerId','stamp'])
   messages.createIndex('period',['shop','stamp'])
   messages.createIndex('signature','signature',{unique:true})
   messages.createIndex('shop','shop')
@@ -35,8 +38,10 @@ async function openStore(id){
    return write(db,'settings',tx=>tx.objectStore('settings').put(value,shop))
   },
   ...archives(db),
+  ...browse(db),
+  scan:(...args)=>scanShop(db,...args),
   close:()=>db.close(),
-  async import(text,fallback,onlyNew=false){
+  async import(text,fallback){
    let rows
    try{
     rows=/^[\s\uFEFF]*[\[{]/.test(text)?parseJsonRows(JSON.parse(text.trim())):parseCSV(text)
@@ -53,13 +58,6 @@ async function openStore(id){
     tx.oncomplete=()=>resolve(added)
     tx.onabort=()=>reject(tx.error)
     const table=tx.objectStore('messages')
-    if(onlyNew){
-     for(const shop of new Set(ok.map(r=>r.shop))){
-      for(const q of [table.index('shop').getKey(shop),tx.objectStore('settings').getKey(shop)]){
-       q.onsuccess=()=>{if(q.result!==undefined)tx.abort()}
-      }
-     }
-    }
     const entries=unique.entries()
     // Bound outstanding IDB requests without splitting the atomic import.
     function next(){

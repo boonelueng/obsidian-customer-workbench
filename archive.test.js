@@ -1,0 +1,37 @@
+const test=require('node:test'),assert=require('node:assert/strict')
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os')
+require('fake-indexeddb/auto')
+const {openStore}=new Function('require',['parser','quality','store','backup','browse'].map(f=>fs.readFileSync(f+'.js','utf8')).join('\n')+'\nreturn {openStore}')(require)
+test('分块备份刷盘后发布，截断文件恢复回滚，完整文件可恢复',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-test-'))
+ const db=await openStore('test-files'),copy=await openStore('test-copy')
+ const pass='sufficient-length'
+ await db.import(JSON.stringify(Array.from({length:1100},(_,i)=>({shop:'甲',consumerId:'c',sender:'客户',content:String(i),time:'2026-01-01'}))))
+ const file=await db.backupFile('甲',pass,dir)
+ t.after(()=>{fs.unlinkSync(file);fs.rmdirSync(dir)})
+ assert.deepEqual(fs.readdirSync(dir),[path.basename(file)])
+ const data=fs.readFileSync(file,'utf8')
+ assert.ok(data.split('\n').length>4)
+ await assert.rejects(copy.restore(new Blob([data.slice(0,-20)]),pass))
+ assert.deepEqual(await copy.shops(),[])
+ await copy.restore(new Blob([data]),pass)
+ assert.deepEqual(await copy.rows('甲'),await db.rows('甲'))
+})
+
+test('旧版单块 CWB 备份兼容恢复',async()=>{
+ const db=await openStore('legacy-cwb')
+ const crypto=require('node:crypto'),pass='legacy-password',salt=crypto.randomBytes(16),iv=crypto.randomBytes(12)
+ const cipher=crypto.createCipheriv('aes-256-gcm',crypto.scryptSync(pass,salt,32),iv)
+ const pack={schema:1,shop:'旧店',reviews:[],messages:[],settings:{names:['客服'],words:[]}}
+ const body=cipher.update(JSON.stringify(pack)),end=cipher.final()
+ const raw=Buffer.concat([salt,iv,cipher.getAuthTag(),body,end]).toString('base64')
+ assert.equal(await db.restore(new Blob([raw]),pass),'旧店')
+ assert.deepEqual((await db.config('旧店')).names,['客服'])
+})
+test('备份发布失败清理临时文件且不覆盖已有文件',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cw-fail-'))
+ t.after(()=>fs.rmdirSync(dir))
+ const db=await openStore('fail-file')
+ await assert.rejects(db.backupFile('店','short',dir))
+ assert.deepEqual(fs.readdirSync(dir),[])
+})

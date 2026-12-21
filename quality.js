@@ -162,7 +162,7 @@ function qualityCoverage(records, selected, { gapMinutes, signature, staffNames 
 }
 
 /** Apply deterministic rules to the local record snapshot and retain stable session anchors. */
-function scanOfflineQuality(records, selected, { gapMinutes, words, signature, staffNames = [], rulesByShop = {} }) {
+function scanOfflineQuality(records, selected, { gapMinutes, words, signature, staffNames = [], rulesByShop = {}, horizon = -Infinity }) {
   const matchesWord = wordMatcher(words)
   const findings = []
   const locations = new Map()
@@ -170,9 +170,10 @@ function scanOfflineQuality(records, selected, { gapMinutes, words, signature, s
   const sessions = qualityCoverage(records, selected, { gapMinutes, signature, staffNames, configs })
   const performance = new Map()
   const lastTime = new Map()
+  let dependsOnTime=false
   for (const session of sessions) {
     const end = session.messages.at(-1).time
-    if (end != null) lastTime.set(session.shop,Math.max(lastTime.get(session.shop) ?? -Infinity,end))
+    if (end != null) lastTime.set(session.shop,Math.max(horizon,lastTime.get(session.shop) ?? -Infinity,end))
   }
   // Keep promises distinct by shop, buyer, operation and explicit order.
   const promises = new Map()
@@ -309,6 +310,7 @@ function scanOfflineQuality(records, selected, { gapMinutes, words, signature, s
       carried = pending
       pending = undefined
     }
+    if (pending && pending.time != null || unresolved.length) dependsOnTime=true
     if (pending && pending.time != null) flag('回复超时或未回复',
       (workingSeconds(pending.time,lastTime.get(shop),rules)>=rules.unanswered*60?'长时间未回复。':'')+'选中范围内未找到后续客服回复，可能缺少后续记录。',null,pending.record)
     else if (uncertain || pending) flag('回复超时或未回复', '后续消息的发送方或时间无法确认，需人工核对回复情况。',null,uncertain ?? pending.record)
@@ -331,5 +333,6 @@ function scanOfflineQuality(records, selected, { gapMinutes, words, signature, s
   const staff = Array.from(performance.values(),row=>({...row,
     average:row.replies ? Math.round(row.seconds/row.replies) : null,
     rate:row.checks ? Math.round(row.late*1000/row.checks)/10 : null}))
-  return { findings, checkedSessions, staff, coverage: sessions.map(({ key, shop }) => ({ key, shop })) }
+  return { findings, checkedSessions, staff, dependsOnTime, coverage: sessions.map(({ key, shop }) => ({ key, shop })) }
 }
+

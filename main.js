@@ -94,11 +94,13 @@ function buildRecordAnchor(record) {
 
 
 async function openStore(id){
- const req=indexedDB.open('customer-workbench:'+id,3)
+ const req=indexedDB.open('customer-workbench:'+id,4)
  req.onupgradeneeded=()=>{
   if(!req.result.objectStoreNames.contains('settings'))req.result.createObjectStore('settings')
   if(req.result.objectStoreNames.contains('messages')){
    const old=req.transaction.objectStore('messages')
+   old.createIndex('timeline',['shop','consumerId','stamp'])
+   if(old.indexNames.contains('period'))return
    old.createIndex('period',['shop','stamp'])
    const q=old.openCursor()
    q.onsuccess=()=>{
@@ -111,6 +113,7 @@ async function openStore(id){
   }
   req.result.createObjectStore('reviews')
   const messages=req.result.createObjectStore('messages',{autoIncrement:true})
+  messages.createIndex('timeline',['shop','consumerId','stamp'])
   messages.createIndex('period',['shop','stamp'])
   messages.createIndex('signature','signature',{unique:true})
   messages.createIndex('shop','shop')
@@ -130,8 +133,10 @@ async function openStore(id){
    return write(db,'settings',tx=>tx.objectStore('settings').put(value,shop))
   },
   ...archives(db),
+  ...browse(db),
+  scan:(...args)=>scanShop(db,...args),
   close:()=>db.close(),
-  async import(text,fallback,onlyNew=false){
+  async import(text,fallback){
    let rows
    try{
     rows=/^[\s\uFEFF]*[\[{]/.test(text)?parseJsonRows(JSON.parse(text.trim())):parseCSV(text)
@@ -148,13 +153,6 @@ async function openStore(id){
     tx.oncomplete=()=>resolve(added)
     tx.onabort=()=>reject(tx.error)
     const table=tx.objectStore('messages')
-    if(onlyNew){
-     for(const shop of new Set(ok.map(r=>r.shop))){
-      for(const q of [table.index('shop').getKey(shop),tx.objectStore('settings').getKey(shop)]){
-       q.onsuccess=()=>{if(q.result!==undefined)tx.abort()}
-      }
-     }
-    }
     const entries=unique.entries()
     // Bound outstanding IDB requests without splitting the atomic import.
     function next(){
@@ -290,7 +288,7 @@ async function unseal(data,password){
   (pack.settings&&![pack.settings.names,pack.settings.words].every(a=>Array.isArray(a)&&a.every(x=>typeof x==='string'))))throw Error('无效备份')
  return pack
 }
-function archives(db){
+function legacyArchives(db){
  // Check and mutate under one transaction so concurrent imports cannot invalidate the check.
  async function snapshot(shop,apply){
   let pack
@@ -306,14 +304,6 @@ function archives(db){
   return pack
  }
  return {
-  async backup(shop,password){
-   const salt=cryptoLib.randomBytes(16),iv=cryptoLib.randomBytes(12)
-   const key=await archiveKey(password,salt)
-   const cipher=cryptoLib.createCipheriv('aes-256-gcm',key,iv)
-   const body=cipher.update(JSON.stringify(await snapshot(shop)))
-   const tail=cipher.final()
-   return Bytes.concat([salt,iv,cipher.getAuthTag(),body,tail]).toString('base64')
-  },
   async remove(shop,data,password){
    const saved=await unseal(data,password)
    await snapshot(shop,(current,tx,ids)=>{
@@ -335,11 +325,196 @@ function archives(db){
   }
  }
 }
+function archives(db){
+ const legacy=legacyArchives(db)
+ const fs=require('fs')
+ const stores=['messages','reviews','settings']
+ const iv=i=>{const bytes=Bytes.alloc(12);bytes.writeUInt32BE(i,8);return bytes}
+ // A single transaction captures both the settings and ordered rows. The same
+ // traversal computes the current digest immediately before a guarded deletion.
+ async function walk(shop,emit,expected){
+  await new Promise((resolve,reject)=>{
+   const tx=db.transaction(stores,expected?'readwrite':'readonly')
+   tx.onabort=()=>reject(tx.error||Error('备份与当前数据不一致'))
+   tx.oncomplete=()=>resolve()
+   const hash=createHash('sha256')
+   const push=entry=>{hash.update(JSON.stringify(entry)+'\n');emit(entry)}
+   const guard=fn=>()=>{try{fn()}catch(e){tx.abort();reject(e)}}
+   const setting=tx.objectStore('settings').get(shop)
+   setting.onsuccess=guard(()=>{
+    push(['shop',shop,setting.result??null])
+    if(expected)tx.objectStore('settings').delete(shop)
+    const reviews=tx.objectStore('reviews').openCursor()
+    reviews.onsuccess=guard(()=>{
+     const cursor=reviews.result
+     if(cursor){
+      if(JSON.parse(cursor.key)[0]===shop){
+       push(['review',cursor.key,cursor.value])
+       if(expected)cursor.delete()
+      }
+      cursor.continue()
+      return
+     }
+     const messages=tx.objectStore('messages').index('shop').openCursor(shop)
+     messages.onsuccess=guard(()=>{
+      const cursor=messages.result
+      if(cursor){
+       push(['message',cursor.value])
+       if(expected)cursor.delete()
+       cursor.continue()
+      }else if(expected&&expected!==hash.digest('hex'))tx.abort()
+     })
+    })
+   })
+  })
+ }
+ async function encode(shop,password,output){
+  const salt=cryptoLib.randomBytes(16)
+  const key=await archiveKey(password,salt)
+  output('CWB2 '+salt.toString('hex')+'\n')
+  let index=0,chunk=[],size=0
+  function flush(){
+   const cipher=cryptoLib.createCipheriv('aes-256-gcm',key,iv(index++))
+   const body=Bytes.concat([cipher.update(JSON.stringify(chunk)),cipher.final(),cipher.getAuthTag()])
+   output(body.toString('base64')+'\n')
+   chunk=[]
+   size=0
+  }
+  await walk(shop,entry=>{
+   chunk.push(entry)
+   size+=JSON.stringify(entry).length
+   if(chunk.length>=500||size>=512*1024)flush()
+  })
+  if(chunk.length)flush()
+  flush() // The authenticated empty frame is mandatory.
+ }
+ async function* decode(blob,password){
+  let index=0,key,rest='',ended=false
+  for await(const bytes of blob.stream()){
+   rest+=Bytes.from(bytes).toString('ascii')
+   const lines=rest.split('\n')
+   rest=lines.pop()
+   for(const line of lines){
+    if(!key){
+     if(!/^CWB2 [a-f0-9]{32}$/.test(line))throw Error('无效文件头')
+     key=await archiveKey(password,Bytes.from(line.slice(5),'hex'))
+     continue
+    }
+    if(ended)throw Error('多余数据')
+    const bytes=Bytes.from(line,'base64')
+    if(line!==bytes.toString('base64'))throw Error('数据损坏')
+    const cipher=cryptoLib.createDecipheriv('aes-256-gcm',key,iv(index++))
+    cipher.setAuthTag(bytes.subarray(-16))
+    const entries=JSON.parse(Bytes.concat([cipher.update(bytes.subarray(0,-16)),cipher.final()]).toString())
+    if(!Array.isArray(entries))throw Error('无效备份')
+    if(!entries.length)ended=true
+    else yield entries
+   }
+  }
+  if(!ended||rest)throw Error('备份不完整')
+ }
+ async function backupFile(shop,password,dir){
+  await fs.promises.mkdir(dir,{recursive:true,mode:0o700})
+  const path=require('path').join(dir,Date.now()+'-'+cryptoLib.randomBytes(8).toString('hex')+'.cwb')
+  const temp=path+'.partial'
+  const hash=createHash('sha256')
+  const fd=fs.openSync(temp,'wx',0o600)
+  try{
+   try{
+    await encode(shop,password,line=>{
+     fs.writeFileSync(fd,line)
+     hash.update(line)
+    })
+    fs.fsyncSync(fd)
+   }finally{fs.closeSync(fd)}
+   const verified=createHash('sha256')
+   for await(const chunk of fs.createReadStream(temp))verified.update(chunk)
+   if(!verified.digest().equals(hash.digest()))throw Error('回读不一致')
+   await fs.promises.rename(temp,path)
+   return path
+  }catch(e){
+   await fs.promises.unlink(temp).catch(()=>{})
+   throw e
+  }
+ }
+ async function load(data,password,removeShop){
+  const blob=typeof data==='string'?new Blob([data]):data
+  if(await blob.slice(0,5).text()!=='CWB2 '){
+   const raw=await blob.text()
+   return removeShop===undefined?legacy.restore(raw,password):legacy.remove(removeShop,raw,password)
+  }
+  const frames=decode(blob,password)
+  const first=await frames.next()
+  const [tag,shop,settings]=first.value[0]
+  if(tag!=='shop'||typeof shop!=='string'||!shop)throw Error('无效店铺')
+  if(removeShop!==undefined){
+   if(removeShop!==shop)throw Error('店铺不匹配')
+   const hash=createHash('sha256')
+   const add=rows=>rows.forEach(row=>hash.update(JSON.stringify(row)+'\n'))
+   add(first.value)
+   for await(const rows of frames)add(rows)
+   return walk(shop,()=>{},hash.digest('hex'))
+  }
+  await write(db,stores,tx=>{
+   const messages=tx.objectStore('messages'),reviews=tx.objectStore('reviews'),config=tx.objectStore('settings')
+   const count=messages.index('shop').count(shop),existing=config.getKey(shop)
+   const review=reviews.openKeyCursor()
+   review.onsuccess=()=>{
+    if(count.result||existing.result!==undefined)return tx.abort()
+    if(review.result){
+     if(JSON.parse(review.result.key)[0]===shop)return tx.abort()
+     return review.result.continue()
+    }
+    if(settings)config.add(settings,shop)
+    apply(first.value.slice(1))
+   }
+   function apply(rows){
+    try{
+     for(const [kind,item,value] of rows){
+      if(kind==='message'&&item.shop===shop&&item.consumerId&&Number.isFinite(Date.parse(item.time))&&
+        item.signature===createHash('sha256').update(buildRecordSig(item)).digest('hex')){
+       messages.add({...item,stamp:Date.parse(item.time)})
+      }else if(kind==='review'&&JSON.parse(item)[0]===shop&&['pending','confirmed','dismissed'].includes(value)){
+       reviews.add(value,item)
+      }else return tx.abort()
+     }
+     // Keep this restore atomic across asynchronous file reads. Schedule each
+     // batch only inside an active IDB request callback, with bounded backpressure.
+     let next,failed=false
+     frames.next().then(value=>next=value,()=>failed=true)
+     function poll(){
+      if(failed)return tx.abort()
+      if(!next)config.getKey(shop).onsuccess=poll
+      else if(!next.done)apply(next.value)
+     }
+     poll()
+    }catch{tx.abort()}
+   }
+  })
+  return shop
+ }
+ return {
+  backupFile,
+  async backup(shop,password){
+   const chunks=[]
+   await encode(shop,password,line=>chunks.push(line))
+   return chunks.join('')
+  },
+  remove:(shop,data,password)=>load(data,password,shop),
+  restore:(data,password)=>load(data,password)
+ }
+}
+
 function archivePanel(parent,shops,db,refresh){
  const panel=parent.createDiv({cls:'cw-card'})
  panel.createEl('h3',{text:'本机加密备份'})
  const dir=require('path').join(require('os').homedir(),'.customer-workbench','backups')
  panel.createEl('p',{text:'每个文件包含一家店的全部聊天、复核及设置，不包含笔记。请妥善保管口令，丢失无法找回。保存位置 '+dir})
+ const interrupted=panel.createEl('p')
+ require('fs').promises.readdir(dir).then(files=>{
+  const count=files.filter(name=>name.endsWith('.cwb.partial')).length
+  if(count)interrupted.setText('检测到 '+count+' 个进行中或中断的临时备份。请勿用于恢复。确认没有正在备份的窗口后，可手动清理 .cwb.partial 文件。')
+ }).catch(e=>{if(e.code!=='ENOENT')interrupted.setText('无法检查备份目录，请确认权限。')})
  const row=panel.createDiv({cls:'cw-bar'})
  const shop=row.createEl('select',{attr:{'aria-label':'备份店铺'}})
  shops.forEach(value=>shop.createEl('option',{value,text:value}))
@@ -349,14 +524,7 @@ function archivePanel(parent,shops,db,refresh){
   if(password.value.length<12)return status.setText('请设置至少 12 位口令')
   const pass=password.value
   password.value=''
-  const data=await db.backup(shop.value,pass)
-  const fs=require('fs').promises
-  await fs.mkdir(dir,{recursive:true,mode:0o700})
-  const file=require('path').join(dir,Date.now()+'.cwb')
-  await fs.writeFile(file,data,{flag:'wx',mode:0o600})
-  const saved=await fs.readFile(file,'utf8')
-  if(saved!==data)throw Error('写入不完整')
-  await unseal(saved,pass)
+  const file=await db.backupFile(shop.value,pass,dir)
   status.setText('备份已回读验证 '+file)
  })
  const area=panel.createDiv({cls:'cw-bar'})
@@ -365,7 +533,7 @@ function archivePanel(parent,shops,db,refresh){
   const input=file.files[0],pass=password.value
   if(!input||!pass)return status.setText('请选择备份文件，并在上方输入口令')
   password.value=''
-  try{await action(await input.text(),pass)}
+  try{await action(input,pass)}
   catch{status.setText('未完成。请检查口令、备份完整性及店铺状态。恢复要求目标店铺不存在，删除要求备份与当前数据完全一致。')}
  }
  button(area,'恢复到空缺店铺',()=>run(async(data,pass)=>{
@@ -390,6 +558,8 @@ function archivePanel(parent,shops,db,refresh){
  }
  button(panel,'关闭',()=>parent.empty())
 }
+
+
 
 const {createHash}=require('crypto')
 const defaults={
@@ -555,7 +725,7 @@ function qualityCoverage(records, selected, { gapMinutes, signature, staffNames 
 }
 
 /** Apply deterministic rules to the local record snapshot and retain stable session anchors. */
-function scanOfflineQuality(records, selected, { gapMinutes, words, signature, staffNames = [], rulesByShop = {} }) {
+function scanOfflineQuality(records, selected, { gapMinutes, words, signature, staffNames = [], rulesByShop = {}, horizon = -Infinity }) {
   const matchesWord = wordMatcher(words)
   const findings = []
   const locations = new Map()
@@ -563,9 +733,10 @@ function scanOfflineQuality(records, selected, { gapMinutes, words, signature, s
   const sessions = qualityCoverage(records, selected, { gapMinutes, signature, staffNames, configs })
   const performance = new Map()
   const lastTime = new Map()
+  let dependsOnTime=false
   for (const session of sessions) {
     const end = session.messages.at(-1).time
-    if (end != null) lastTime.set(session.shop,Math.max(lastTime.get(session.shop) ?? -Infinity,end))
+    if (end != null) lastTime.set(session.shop,Math.max(horizon,lastTime.get(session.shop) ?? -Infinity,end))
   }
   // Keep promises distinct by shop, buyer, operation and explicit order.
   const promises = new Map()
@@ -702,6 +873,7 @@ function scanOfflineQuality(records, selected, { gapMinutes, words, signature, s
       carried = pending
       pending = undefined
     }
+    if (pending && pending.time != null || unresolved.length) dependsOnTime=true
     if (pending && pending.time != null) flag('回复超时或未回复',
       (workingSeconds(pending.time,lastTime.get(shop),rules)>=rules.unanswered*60?'长时间未回复。':'')+'选中范围内未找到后续客服回复，可能缺少后续记录。',null,pending.record)
     else if (uncertain || pending) flag('回复超时或未回复', '后续消息的发送方或时间无法确认，需人工核对回复情况。',null,uncertain ?? pending.record)
@@ -724,8 +896,9 @@ function scanOfflineQuality(records, selected, { gapMinutes, words, signature, s
   const staff = Array.from(performance.values(),row=>({...row,
     average:row.replies ? Math.round(row.seconds/row.replies) : null,
     rate:row.checks ? Math.round(row.late*1000/row.checks)/10 : null}))
-  return { findings, checkedSessions, staff, coverage: sessions.map(({ key, shop }) => ({ key, shop })) }
+  return { findings, checkedSessions, staff, dependsOnTime, coverage: sessions.map(({ key, shop }) => ({ key, shop })) }
 }
+
 
 async function knowledgePanel(parent,app){
  const folder='客服知识库'
@@ -802,61 +975,245 @@ async function knowledgePanel(parent,app){
  await search()
 }
 
-function previewHistory(text,fallback=''){
- let records
- try{records=JSON.parse(text.trim())}catch{throw Error('无效的 JSON')}
- if(!Array.isArray(records)||!records.length)throw Error('需要非空的 DSH 记录数组')
- const counts=new Map()
- const fields=['consumerId','shop','account','sender','type','time','content','file']
- const clean=records.map((row,i)=>{
-  if(!row||fields.some(key=>row[key]!=null&&typeof row[key]!=='string')||
-   !row.consumerId?.trim()||!row.sender?.trim()||!validMessageTime(row.time?.trim()||'')||
-   !(row.content?.trim()||row.file?.trim()))throw Error('第 '+(i+1)+' 条记录无效，请检查客户 ID、发送方、时间、正文或附件')
-  const shop=row.shop?.trim()||fallback.trim()
-  if(!shop)throw Error('有未归属的记录，请填写默认店铺')
-  counts.set(shop,(counts.get(shop)||0)+1)
-  // Drop DSH metadata and unrelated alias columns before importing.
-  return Object.fromEntries(fields.map(key=>[key,row[key]??'']))
- })
- const payload=JSON.stringify(clean)
- return {counts,async commit(db){
-  if((await db.shops()).some(shop=>counts.has(shop)))throw Error('目标店铺已存在，请使用空白笔记库或新的店名')
-  return db.import(payload,fallback,true)
- }}
+function browse(db){
+ const table=()=>db.transaction('messages').objectStore('messages')
+ function bounds({from,to}){
+  return [from?Date.parse(from+'T00:00:00'):-Infinity,to?Date.parse(to+'T23:59:59.999'):Infinity]
+ }
+ return {
+  async health(){
+   const t=table()
+   const [messages,...counts]=await Promise.all([t.count(),...['timeline','client','signature','shop','period'].map(name=>t.index(name).count())].map(read))
+   return {messages,healthy:counts.every(n=>n===messages)}
+  },
+  customers(filter,after){
+   const {shop,query=''}=filter
+   const [start,end]=bounds(filter)
+   const ids=[]
+   const range=IDBKeyRange.bound(after?[shop,after,[]]:[shop],[shop,[]])
+   const index=table().index('timeline')
+   const q=query?index.openCursor(range):index.openKeyCursor(range)
+   return new Promise((resolve,reject)=>{
+    q.onerror=()=>reject(q.error)
+    q.onsuccess=()=>{
+     const c=q.result
+     if(!c)return resolve({ids})
+     const [,id,stamp]=c.key
+     if(stamp<start)return c.continue([shop,id,start])
+     if(stamp<=end){
+      if(query&&!id.includes(query)&&!c.value.sender.includes(query)&&!c.value.account.includes(query))return c.continue()
+      if(ids.length===50)return resolve({ids,next:ids.at(-1)})
+      ids.push(id)
+     }
+     c.continue([shop,id,[]])
+    }
+   })
+  },
+  async timeline(filter,id,offset=0,evidence){
+   const [start,end]=bounds(filter)
+   const key=t=>[filter.shop,id,t]
+   const index=table().index('timeline')
+   const range=IDBKeyRange.bound(key(start),key(end))
+   const count=read(index.count(range))
+   if(evidence){
+    const stamp=evidence.stamp
+    const [before,same]=await Promise.all([
+     stamp===start?0:read(index.count(IDBKeyRange.bound(key(start),key(stamp),false,true))),
+     read(index.getAll(key(stamp)))
+    ])
+    const i=same.findIndex(r=>r.signature===evidence.signature)
+    if(i<0)throw Error('证据已失效')
+    offset=Math.floor((before+i)/50)*50
+   }
+   const total=await count
+   const items=[]
+   if(offset<total)await new Promise((resolve,reject)=>{
+    const q=table().index('timeline').openCursor(range)
+    let skip=offset
+    q.onerror=()=>reject(q.error)
+    q.onsuccess=()=>{
+     const c=q.result
+     if(!c)return resolve()
+     if(skip){c.advance(skip);skip=0;return}
+     items.push(c.value)
+     if(items.length===50)return resolve()
+     c.continue()
+    }
+   })
+   return {items,total,offset}
+  }
+ }
 }
 
-function migrationPanel(parent,db,onDone){
- parent.createEl('p',{text:'请选择已备份的 DSH records.json 副本。仅迁移聊天消息到新店，不导入批注、质检或配置。原文件保持不变。'})
- const bar=parent.createDiv({cls:'cw-bar'})
- const file=bar.createEl('input',{attr:{type:'file',accept:'.json','aria-label':'历史记录副本'}})
- const fallback=bar.createEl('input',{placeholder:'未归属记录的默认店铺'})
- const preview=parent.createDiv()
- let version=0
- file.onchange=fallback.oninput=()=>{version++;preview.empty()}
- button(bar,'预览迁移',async()=>{
-  const token=++version
-  preview.empty()
-  const source=file.files[0]
-  if(!source?.size||source.size>16*1024*1024)return preview.setText('请选择 16 MiB 以内的非空 UTF-8 JSON 文件')
-  const text=new TextDecoder('utf-8',{fatal:true}).decode(await source.arrayBuffer())
-  if(token!==version)return
-  let plan
-  try{plan=previewHistory(text,fallback.value)}catch(e){return preview.setText(e.message)}
-  const existing=await db.shops()
-  if(token!==version)return
-  preview.createEl('p',{text:'以下为去重前的消息数'})
-  for(const [name,count] of plan.counts)preview.createDiv({text:name+' · '+count+' 条'})
-  if(existing.some(name=>plan.counts.has(name)))return preview.createEl('p',{text:'包含已有店铺，整批停止。请使用空白笔记库。'})
-  button(preview,'确认迁移到新店',async()=>{
-   if(version!==token)return
-   version++
-   preview.empty()
-   const n=await plan.commit(db)
-   new Notice('迁移完成，新增 '+n+' 条消息')
-   await onDone(plan.counts.keys().next().value)
-  })
+const qualityCaches=new WeakMap()
+
+async function scanShop(db,shop,names=[],words=[],from='',to='',progress=()=>{}){
+ const start=from?Date.parse(from+'T00:00:00'):-Infinity
+ const end=to?Date.parse(to+'T23:59:59.999'):Infinity
+ const period=IDBKeyRange.bound([shop,start],[shop,end])
+ const table=()=>db.transaction('messages').objectStore('messages')
+ const size=10000
+ const source=table()
+ const [last,latest]=await Promise.all([
+  read(source.index('period').openKeyCursor(period,'prev')),
+  read(source.openKeyCursor(null,'prev'))
+ ])
+ const horizon=last?.key[1]
+ const cache=qualityCaches.get(db)||new Map()
+ qualityCaches.set(db,cache)
+ const job={days:new Map(),messageCount:0,cachedMessages:0,checkedSessions:0,findings:[],reviews:{},background:true}
+ const agents=new Map()
+ async function processBatch(records){
+  if(!records.length)return
+  const digest=createHash('sha256').update(JSON.stringify([shop,names,words]))
+  for(const r of records){
+   digest.update(JSON.stringify([r.signature,r.account]))
+   const d=new Date(r.stamp)
+   const day=[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')
+   job.days.set(day,(job.days.get(day)||0)+1)
+  }
+  const key=digest.digest('hex')
+  let batch=cache.get(key)
+  if(!batch||batch.dependsOnTime&&batch.horizon!==horizon){
+   batch=await backgroundScan({records,names,words,horizon})
+   batch.horizon=horizon
+   // Cap retained summaries even when every message triggers an alert.
+   if(batch.findings.length+batch.staff.length<=500){
+    cache.set(key,batch)
+    if(cache.size>128)cache.delete(cache.keys().next().value)
+   }
+  }else job.cachedMessages+=records.length
+  for(const f of batch.findings){
+   const {recordIndex,...finding}=f
+   const {consumerId,signature,stamp}=records[recordIndex]
+   job.findings.push({...finding,consumerId,signature,stamp,
+    issue:f.issue.replace(/ · 会话 (\d+) · /,(_,n)=>' · 会话 '+(job.checkedSessions+Number(n))+' · ')})
+  }
+  job.checkedSessions+=batch.checkedSessions
+  for(const row of batch.staff){
+   if(!agents.has(row.name))agents.set(row.name,{...row})
+   else{
+    const combined=agents.get(row.name)
+    for(const stat of ['sessions','checks','late','seconds','replies'])combined[stat]+=row[stat]
+   }
+  }
+  job.messageCount+=records.length
+  progress(job.messageCount)
+ }
+ if(last){
+  const narrow=from||to?await read(table().index('period').getAll(period,size+1)):null
+  if(narrow&&narrow.length<=size)await processBatch(narrow)
+  else{
+   // The final customer may continue beyond the page. Read it again on the next page.
+   let lower=[shop]
+   while(true){
+    const range=IDBKeyRange.bound(lower,[shop,[]])
+    let rows=await read(table().index('timeline').getAll(range,size+1))
+    const more=rows.length>size
+    if(more){
+     const id=rows[size].consumerId
+     if(rows[0].consumerId===id){
+      const customer=IDBKeyRange.bound([shop,id,start],[shop,id,end])
+      rows=await read(table().index('timeline').getAll(customer))
+      lower=[shop,id,[]]
+     }else{
+      rows=rows.slice(0,rows.findIndex(r=>r.consumerId===id))
+      lower=[shop,id]
+     }
+    }
+    await processBatch(rows.filter(r=>r.stamp>=start&&r.stamp<=end))
+    if(!more)break
+   }
+  }
+ }
+ job.staff=Array.from(agents.values(),row=>({...row,average:row.replies?Math.round(row.seconds/row.replies):null,rate:row.checks?Math.round(row.late*1000/row.checks)/10:null}))
+ job.reviewIds=job.findings.map(f=>JSON.stringify([f.shop,f.agent,f.category,f.topic,f.messageKeys]))
+ const tx=db.transaction(['messages','reviews'])
+ const rows=tx.objectStore('messages')
+ const reviews=tx.objectStore('reviews')
+ // Keep only a small number of review requests in flight, even on a noisy shop.
+ let next=0
+ const finished=new Promise((resolve,reject)=>{
+  tx.oncomplete=resolve
+  tx.onabort=()=>reject(tx.error||Error('复核读取中断'))
  })
+ function readNext(){
+  const i=next++
+  if(i>=job.reviewIds.length)return
+  const key=job.reviewIds[i]
+  const q=reviews.get(key)
+  q.onsuccess=()=>{
+   job.reviews[key]={decision:q.result,category:job.findings[i].category}
+   readNext()
+  }
+ }
+ for(let i=0;i<64;i++)readNext()
+ // Imports only append and removal always covers the entire shop.
+ const [final,tail]=await Promise.all([
+  read(rows.openKeyCursor(null,'prev')),read(rows.index('period').openKeyCursor(period,'prev')),finished
+ ])
+ if(final?.primaryKey!==latest?.primaryKey||tail?.primaryKey!==last?.primaryKey)throw Error('质检期间数据变化，请重新质检')
+ job.scores=scoreStaff(job,job.reviews)
+ return job
 }
+
+
+async function importFile(store,file,fallback,progress=()=>{}){
+ let added=0
+ const decoder=new TextDecoder('utf-8',{fatal:true})
+ const fail=(reason)=>Object.assign(new Error(reason+'。已新增 '+added+' 条，已提交批次保留，修正后可重新导入。'),{added})
+ async function save(text){
+  try{added+=await store.import(text,fallback)}
+  catch{throw fail('本批未导入，请检查店铺、客户 ID、发送方、日期、内容或附件以及可用空间')}
+  progress(added)
+ }
+ if(!file?.size)throw fail('请选择非空文件')
+ if(/\.json$/i.test(file.name)){
+  if(file.size>16*1024*1024)throw fail('JSON 上限 16 MiB，大文件请转成 CSV')
+  let text
+  try{text=decoder.decode(await file.arrayBuffer())}catch{throw fail('请检查文件权限及 UTF-8 编码')}
+  if(!/^\s*[\[{]/.test(text))throw fail('JSON 格式错误')
+  await save(text)
+  return added
+ }
+ let header='',tail='',quoted=false,rows=[],chars=0,any=false
+ async function flush(){
+  await save(header+'\n'+rows.join('\n'))
+  rows=[]
+  chars=0
+ }
+ const size=64*1024
+ for(let offset=0;offset<file.size;offset+=size){
+  const last=offset+size>=file.size
+  let chunk
+  try{chunk=decoder.decode(await file.slice(offset,offset+size).arrayBuffer(),{stream:!last})}
+  catch{throw fail('请检查文件权限及 UTF-8 编码')}
+  if(last)chunk+='\n'
+  let start=0
+  for(let i=0;i<chunk.length;i++){
+   // Escaped double quotes toggle twice, even when split between chunks.
+   if(chunk[i]==='"')quoted=!quoted
+   if(quoted||!(chunk[i]==='\r'||chunk[i]==='\n'))continue
+   const record=tail+chunk.slice(start,i)
+   tail=''
+   start=i+1
+   if(record.length>2*1024*1024)throw fail('CSV 单行过长，请检查引号')
+   if(!record.trim())continue
+   if(!header){header=record;continue}
+   rows.push(record)
+   chars+=record.length
+   any=true
+   if(rows.length>=2000||chars>=2*1024*1024)await flush()
+  }
+  tail+=chunk.slice(start)
+  if(tail.length>2*1024*1024)throw fail('CSV 单行过长，请检查引号')
+ }
+ if(quoted)throw fail('CSV 引号未闭合')
+ if(!any)throw fail('CSV 缺少数据')
+ if(rows.length)await flush()
+ return added
+}
+
 
 const {Plugin,ItemView,Notice}=require('obsidian')
 const TYPE='customer-workbench'
@@ -895,20 +1252,21 @@ function report(job,shop,from,to){
  })
  const days=new Map()
  const dayOf=r=>calendarDay(new Date(r.stamp??r.time))
- for(const r of job.records){
+ for(const [day,messages] of job.days??[])days.set(day,{messages,alerts:0,confirmed:0,pending:0})
+ for(const r of job.records??[]){
   const day=dayOf(r)
   if(!days.has(day))days.set(day,{messages:0,alerts:0,confirmed:0,pending:0})
   days.get(day).messages++
  }
  job.findings.forEach((f,i)=>{
-  const row=days.get(dayOf(job.records[f.recordIndex]))
+  const row=days.get(dayOf(f.stamp!=null?f:job.records[f.recordIndex]))
   const decision=job.reviews[job.reviewIds[i]].decision
   row.alerts++
   if(decision==='confirmed')row.confirmed++
   else if(decision!=='dismissed')row.pending++
  })
  return ['# '+reportTitle(from,to),'',safe(shop)+' · '+(from||'最早')+' 至 '+(to||'最新'),
-  '',job.records.length+' 条消息 · '+job.checkedSessions+' 个会话 · '+job.findings.length+' 项提示',
+  '',(job.messageCount??job.records.length)+' 条消息 · '+job.checkedSessions+' 个会话 · '+job.findings.length+' 项提示',
   '','## 绩效排行榜','', '| 名次 | 客服 | 会话 | 平均回复秒数 | 超时率 | 已确认 | 得分 |','|---:|---|---:|---:|---:|---:|---:|',
   ...standings,'','仅人工确认且可计分的问题扣分。按所选期间内的消息计算，边界会话可能不完整。',
   '','## 质检趋势','', '按本机日期统计有消息的天数，提示按证据日期归属。','',
@@ -942,7 +1300,13 @@ class Desk extends ItemView{
  getDisplayText(){return '客服管理工作台'}
  getIcon(){return 'messages-square'}
  async onOpen(){
-  this.db=await openStore(this.app.vault.adapter.getBasePath())
+  this.contentEl.setText('打开本机数据中，首次升级需建立索引，请保持窗口打开…')
+  try{
+   this.db=await openStore(this.app.vault.adapter.getBasePath())
+  }catch{
+   this.contentEl.setText('无法打开数据库。请关闭其他工作台窗口并检查磁盘空间后重试。')
+   return
+  }
   await this.draw()
  }
  async onClose(){this.db?.close()}
@@ -954,19 +1318,22 @@ class Desk extends ItemView{
   const bar=root.createDiv({cls:'cw-bar'})
   const fallback=bar.createEl('input',{placeholder:'缺少店铺列时填写店名'})
   const file=bar.createEl('input',{attr:{type:'file',accept:'.csv,.json','aria-label':'聊天文件'}})
+  const progress=root.createDiv({attr:{role:'status'}})
   button(bar,'导入到本机',async()=>{
-   const f=file.files[0]
-   if(!f||!f.size||f.size>16*1024*1024)return new Notice('请选择非空 UTF-8 CSV 或 JSON，单次最多 16 MiB。')
-   let text
-   try{text=new TextDecoder('utf-8',{fatal:true}).decode(await f.arrayBuffer())}
-   catch{return new Notice('读取失败，请使用 UTF-8 文件。')}
+   const f=file.files[0],shop=fallback.value.trim()
+   if(!f?.size)return new Notice('请选择非空的 CSV 或 JSON 文件')
+   progress.setText('正在读取文件…')
    try{
-    const n=await this.db.import(text,fallback.value)
+    const n=await importFile(this.db,f,shop,added=>progress.setText('本次已新增 '+added+' 条消息'))
     new Notice('新增 '+n+' 条，重复记录已跳过')
-   }catch(e){return new Notice(e.message.startsWith('请检查')?e.message:'导入失败，请检查格式和本机空间。')}
-   await this.draw(fallback.value.trim())
+   }catch(e){
+    progress.setText(e.message)
+    new Notice(e.message,10000)
+    if(!e.added)return
+   }
+   await this.draw(shop)
   })
-  root.createEl('p',{text:'文件中的店铺优先。聊天仅存本机，知识库与手动生成的报告会写入笔记库，可能同步。'})
+  root.createEl('p',{text:'CSV 分批提交，遇错保留已提交批次，修正后可重试。文件中的店铺优先。聊天仅存本机，知识库与手动生成的报告会写入笔记库，可能同步。'})
   button(bar,'新增店铺',async()=>{
    const shop=fallback.value.trim()
    if(!shop)return new Notice('请先在默认店名框填写店铺')
@@ -982,7 +1349,15 @@ class Desk extends ItemView{
    return panel
   }
   button(bar,'客服知识库',()=>knowledgePanel(tool(),this.app))
-  button(bar,'迁移历史记录',()=>migrationPanel(tool(),this.db,shop=>this.draw(shop)))
+  button(bar,'存储检查',async()=>{
+   const panel=tool()
+   const status=panel.createEl('p',{text:'正在检查全部店铺的消息和索引，大库可能需要几分钟，请勿关闭工作台。'})
+   const {messages,healthy}=await this.db.health()
+   const usage=await navigator.storage?.estimate?.()
+   const size=n=>(n/1048576).toFixed(1)+' MiB'
+   status.setText(messages.toLocaleString()+' 条消息 · '+(healthy?'五项索引数量一致':'索引数量异常，请先备份并检查')+
+    (usage?.quota?' · 当前应用存储估算 '+size(usage.usage)+' / '+size(usage.quota):''))
+  })
   button(bar,'备份与恢复',()=>{tools.empty();archivePanel(tools,shops,this.db,shop=>this.draw(shop))})
   if(!shops.length)return root.createEl('p',{text:'请导入 UTF-8 CSV 或 JSON。需要客户ID、发送方、时间、内容或附件，以及店铺或上方默认店名。'})
   const controls=root.createDiv({cls:'cw-bar'})
@@ -1010,46 +1385,57 @@ class Desk extends ItemView{
    body.empty()
    if(from.value&&to.value&&from.value>to.value)return body.setText('开始日期不能晚于结束日期')
    const shop=select.value,a=from.value,b=to.value
-   body.setText('正在读取本机记录…')
-   const job=await this.db.inspect(shop,list(names),list(words),a,b)
-   if(token!==version)return
-   body.empty()
+   const filter={shop,from:a,to:b}
+   const db=this.db
    const nav=body.createDiv({cls:'cw-bar'})
    const panel=body.createDiv()
-   const clients=new Map()
-   for(const r of job.records){
-    if(!clients.has(r.consumerId))clients.set(r.consumerId,[])
-    clients.get(r.consumerId).push(r)
-   }
-   function timeline(parent,id,evidence){
+   let job
+   async function timeline(parent,id,evidence,offset=0){
     parent.empty()
-    const rows=clients.get(id)
-    parent.createEl('h3',{text:'客户 '+id})
-    pages(parent,rows,(box,r)=>{
+    const box=parent.createDiv()
+    const page=await db.timeline(filter,id,offset,evidence)
+    box.createEl('h3',{text:'客户 '+id+' · '+page.total+' 条'})
+    const bar=box.createDiv({cls:'cw-bar'})
+    if(page.offset)button(bar,'上一页',()=>timeline(parent,id,null,page.offset-50))
+    if(page.offset+50<page.total)button(bar,'下一页',()=>timeline(parent,id,null,page.offset+50))
+    for(const r of page.items){
      const line=box.createDiv({cls:'cw-line'})
-     if(r===evidence)line.addClass('cw-focus')
+     if(r.signature===evidence?.signature)line.addClass('cw-focus')
      line.createEl('strong',{text:r.time+' · '+r.sender})
      line.createDiv({text:r.content+(r.file?'\n附件地址 '+r.file:'')})
-    },evidence?Math.floor(rows.indexOf(evidence)/50)*50:0)
-    if(evidence)parent.querySelector('.cw-focus')?.scrollIntoView({block:'nearest'})
+    }
+    if(evidence)box.querySelector('.cw-focus')?.scrollIntoView({block:'nearest'})
    }
-   function chats(){
+   async function chats(){
     panel.empty()
-    const search=panel.createEl('input',{placeholder:'搜索客户或发送方'})
+    const search=panel.createEl('input',{placeholder:'客户 ID、账号或发送方'})
     const grid=panel.createDiv({cls:'cw-grid'})
     const left=grid.createDiv(),right=grid.createDiv()
-    search.oninput=()=>{
-     left.empty()
+    let request=0
+    async function show(query,history=[]){
+     const seq=++request
+     left.setText('查询中…')
      right.empty()
-     const ids=[...clients.keys()].filter(id=>id.includes(search.value)||clients.get(id).some(r=>r.sender.includes(search.value)||r.account.includes(search.value)))
-     pages(left,ids,(box,id)=>button(box,id+' · '+clients.get(id).length,()=>timeline(right,id)))
-     if(ids.length)timeline(right,ids[0])
+     const {ids,next}=await db.customers({...filter,query},history.at(-1))
+     if(seq!==request)return
+     left.empty()
+     const bar=left.createDiv({cls:'cw-bar'})
+     if(history.length)button(bar,'上一页',()=>show(query,history.slice(0,-1)))
+     if(next)button(bar,'下一页',()=>show(query,[...history,next]))
+     const list=left.createDiv()
+     for(const id of ids)button(list,id,()=>timeline(right,id))
+     if(ids.length)await timeline(right,ids[0])
+     else left.setText('没有匹配的客户')
     }
-    search.oninput()
+    const submit=button(panel,'搜索客户',()=>show(search.value.trim()))
+    grid.before(submit)
+    search.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)submit.click()}
+    await show('')
    }
    const stats=()=>report(job,shop,a,b)
    function review(){
     panel.empty()
+    panel.createEl('p',{text:'已检查 '+job.messageCount+' 条 · 复用质检结果 '+job.cachedMessages+' 条'})
     const summary=panel.createDiv({cls:'cw-report'})
     const renderReport=()=>{
      summary.empty()
@@ -1079,8 +1465,7 @@ class Desk extends ItemView{
      const line=box.createDiv({cls:'cw-line'})
      line.createDiv({text:f.issue})
      button(line,'证据',()=>{
-      const r=job.records[f.recordIndex]
-      timeline(right,r.consumerId,r)
+      return timeline(right,f.consumerId,f)
      })
      const choice=line.createEl('select',{attr:{'aria-label':'人工复核'}})
      for(const [value,text] of [['pending','待复核'],['confirmed','确认'],['dismissed','排除']])choice.createEl('option',{value,text})
@@ -1097,9 +1482,19 @@ class Desk extends ItemView{
      }
     })
    }
-   button(nav,'客户时间线 · '+clients.size,chats)
-   button(nav,'质检与绩效 · '+job.findings.length,review).addClass('cw-review')
-   chats()
+   button(nav,'客户时间线',chats)
+   button(nav,'质检与绩效',async()=>{
+    panel.empty()
+    const status=panel.createEl('p',{text:'正在准备质检…',attr:{role:'status'}})
+    const result=await db.scan(shop,list(names),list(words),a,b,n=>{
+     if(token!==version||!panel.contains(status))throw Error('已切换视图')
+     status.setText('质检中 · 已处理 '+n+' 条消息')
+    })
+    if(token!==version||!panel.contains(status))return
+    job=result
+    review()
+   }).addClass('cw-review')
+   await chats()
   }
   const refresh=()=>load().catch(()=>body.setText('本机读取或质检失败'))
   button(controls,'应用筛选',refresh)
@@ -1132,4 +1527,4 @@ module.exports=class Workbench extends Plugin{
 Object.assign(module.exports,{activate,report,openStore})
 
 
-const workerCode="const defaults={\n  \"first\": 3,\n  \"next\": 5,\n  \"unanswered\": 30,\n  \"repeat\": 2,\n  \"promise\": 24,\n  \"start\": \"00:00\",\n  \"end\": \"00:00\",\n  \"names\": [],\n  \"weights\": [\n    25,\n    20,\n    25,\n    15,\n    15\n  ],\n  \"penalties\": [\n    5,\n    5,\n    5,\n    5,\n    5\n  ]\n}\n\nconst dimensions = new Map([\n  ['回复超时或未回复',0],['服务态度',1],['反复追问未解决',2],['售后服务',2],\n  ['服务规范',3],['交易风险',3],['敏感词命中',3],['关键信息解释不清',3],\n  ['承诺待跟进',4],['承诺未兑现',4],\n])\n\nfunction scoreStaff(job, reviews, deductions = []) {\n  const staff = new Map(job.staff.map(row => [JSON.stringify([row.shop,row.name]),{...row,confirmed:0,deductions:[0,0,0,0,0]}]))\n  const seen = new Set()\n  const deducted = new Set()\n  job.findings.forEach((finding,index)=>{\n    const id = job.reviewIds[index]\n    if (seen.has(id) || finding.scorable === false) return\n    seen.add(id)\n    const review = reviews[id]\n    const row = staff.get(JSON.stringify([finding.shop,finding.agent]))\n    if (!row || review?.category === '优秀服务' || review?.decision !== 'confirmed' || finding.category === '优秀服务') return\n    row.confirmed++\n    const dim = dimensions.get(review.category)\n    if (dim === undefined || !row.name) return\n    const event = JSON.stringify([row.shop,row.name,dim,finding.messageKeys?.[0] ?? id])\n    if (deducted.has(event)) return\n    deducted.add(event)\n    deductions[index] = Math.min(row.weights[dim]-row.deductions[dim],row.penalties[dim])\n    row.deductions[dim] += deductions[index]\n  })\n  return Array.from(staff.values(),row=>({...row,score:row.name ? 100-row.deductions.reduce((a,b)=>a+b,0) : null}))\n}\n\n// Intersect each local shift with the waiting interval, including yesterday's overnight shift.\nfunction workingSeconds(from, to, rules) {\n  if (from == null || to == null || to < from) return null\n  if (rules.start === rules.end) return (to - from) / 1000\n  const [startHour,startMinute] = rules.start.split(':').map(Number)\n  const [endHour,endMinute] = rules.end.split(':').map(Number)\n  const overnight = rules.start > rules.end\n  const shift = new Date(from)\n  if (overnight) shift.setDate(shift.getDate()-1)\n  shift.setHours(startHour,startMinute,0,0)\n  let elapsed = 0\n  while (shift.getTime() < to) {\n    const end = new Date(shift)\n    if (overnight) end.setDate(end.getDate()+1)\n    end.setHours(endHour,endMinute,0,0)\n    elapsed += Math.max(0, Math.min(to,end.getTime()) - Math.max(from,shift.getTime()))\n    shift.setDate(shift.getDate()+1)\n  }\n  return elapsed / 1000\n}\n\nconst ACTIONABLE = /[？?]|请问|能否|怎么|什么时候|多久|还没|未收到|未处理|怎么办|能不能/u\nconst REPEATED = /什么时候|多久|还没|未收到|未处理|怎么还|再次问|催一下/u\nfunction subject(text) {\n  return text.match(/退款|退货|换货|补发|发货|联系|回复|反馈|解决|处理/u)?.[0] ?? ''\n}\n\nfunction directSpeech(text) {\n  if (!/[“「\"。，；！？,;!?\\n]|禁止|请勿|不要|不能|不允许|不会|无需|切勿|谨防|拒绝|不建议|并非|没有说|不再|请别/u.test(text)) return text\n  return text.replace(/“[^”]*”|「[^」]*」|\"[^\"]*\"/gu,'')\n    .split(/[，。；！？,;!?\\n]/u)\n    .filter(part => !/禁止|请勿|不要|不能|不允许|不会|无需|切勿|谨防|拒绝|不建议|并非|没有说|不再|请别/u.test(part))\n    .join(' ')\n}\n\nconst PROMISE = /(?:稍后|等一下|稍等|今天|明天|尽快|一个工作日内).{0,12}(?:回复|处理|反馈|联系|解决|补发|发货|退款|退货|换货)/u\nconst RESOLVED = /(?:已经|已|现已)(?:处理完成|处理好|回复|反馈|解决|发货|退款|补发|取消|修改)/u\n\nfunction role(record, staffNames) {\n  const sender = String(record.sender ?? '').trim()\n  if (!sender || record.type === '消息卡片' || /助手|系统|机器人|自动回复|智能客服|chatbot/iu.test(sender) || /系统|机器人|自动回复/u.test(record.type)) return ''\n  if (record.account && sender === record.account) return 'customer'\n  if (staffNames.has(sender)) return 'staff'\n  if (/^(?:客户|消费者|买家)(?:[\\s:：\\p{L}\\d_-]|$)/u.test(sender)) return 'customer'\n  if (/^(?:客服|售后|商家)(?:[\\s:：\\p{L}\\d_-]|$)/u.test(sender)) return 'staff'\n  // Exported buyer account identifies the customer but does not identify unnamed agents.\n  return 'unknown'\n}\n\nfunction messageTime(value) {\n  const text = String(value ?? '').trim()\n  const time = Date.parse(text)\n  if (Number.isFinite(time)) return time\n  const legacy = /^\\d{4}-\\d{1,2}-\\d{1,2}(?:\\s|$)/.test(text) ? Date.parse(text.replace(/-/g, '/')) : NaN\n  return Number.isFinite(legacy) ? legacy : null\n}\n\nfunction wordMatcher(words) {\n  const patterns = words.map((word) => word.toLowerCase().split('*').filter(Boolean)).filter((parts) => parts.length)\n  if (!patterns.length) return () => false\n  return (text) => {\n    const lower = text.toLowerCase()\n    return patterns.some((parts) => {\n      let offset = 0\n      for (const part of parts) {\n        const start = lower.indexOf(part, offset)\n        if (start === -1) return false\n        offset = start + part.length\n      }\n      return true\n    })\n  }\n}\n\nfunction buildSessions(records, gapMinutes, staffNames, configs) {\n  const groups = new Map()\n  const sessions = []\n  for (const record of records) {\n    const key = JSON.stringify([String(record.shop ?? '').trim(), record.consumerId])\n    if (!groups.has(key)) groups.set(key, [])\n    groups.get(key).push({ record, time: messageTime(record.time), role: role(record, configs.get(String(record.shop ?? \"\").trim()) ?? staffNames) })\n  }\n\n  for (const messages of groups.values()) {\n    messages.sort((a, b) => (a.time ?? -Infinity) - (b.time ?? -Infinity))\n    let current\n    let previous\n    for (const message of messages) {\n      if (!current || message.time === null || previous === null || message.time - previous > gapMinutes * 60000) {\n        current = []\n        sessions.push(current)\n      }\n      current.push(message)\n      previous = message.time\n    }\n  }\n  return sessions\n}\n\nfunction qualityCoverage(records, selected, { gapMinutes, signature, staffNames = [], configs }) {\n  return buildSessions(records, gapMinutes, new Set(staffNames), configs).flatMap((full) => {\n    const messages = full.filter(({ record }) => selected.has(record))\n    if (!messages.length) return []\n    const key = full[0].record.signature\n    return [{ key, shop: String(full[0].record.shop ?? '').trim(), messages }]\n  })\n}\n\n/** Apply deterministic rules to the local record snapshot and retain stable session anchors. */\nfunction scanOfflineQuality(records, selected, { gapMinutes, words, signature, staffNames = [], rulesByShop = {} }) {\n  const matchesWord = wordMatcher(words)\n  const findings = []\n  const locations = new Map()\n  const configs = new Map(Object.entries(rulesByShop).map(([shop,r])=>[JSON.parse(shop),new Set([...staffNames,...r.names])]))\n  const sessions = qualityCoverage(records, selected, { gapMinutes, signature, staffNames, configs })\n  const performance = new Map()\n  const lastTime = new Map()\n  for (const session of sessions) {\n    const end = session.messages.at(-1).time\n    if (end != null) lastTime.set(session.shop,Math.max(lastTime.get(session.shop) ?? -Infinity,end))\n  }\n  // Keep promises distinct by shop, buyer, operation and explicit order.\n  const promises = new Map()\n  for (const {shop,messages} of sessions) {\n    for (const {record,time,role:sender} of messages) {\n      const text = String(record.content ?? '')\n      if (!/稍|等|今天|明天|尽快|工作日|已|不用|取消|无需|不需要/u.test(text)) continue\n      const orders = [...text.matchAll(/(?:订单号|单号)[：:\\s]*([A-Za-z0-9_-]+)/gu)].map(m=>m[1])\n      for (const clause of text.split(/[，。；,;\\n]/u)) {\n        const direct = directSpeech(clause)\n        const cancel = sender==='customer' && /不用|取消|无需|不需要/u.test(clause)\n        const complete = sender==='staff' && RESOLVED.test(direct)\n        const promise = sender==='staff' && PROMISE.test(direct)\n        if (!cancel && !complete && !promise) continue\n        const topic = subject(cancel ? clause : (complete ? direct.match(RESOLVED)[0] : direct.match(PROMISE)[0]))\n        if (!topic) continue\n        const key = JSON.stringify([shop,record.consumerId,topic])\n        const order = orders.length === 1 ? orders[0] : ''\n        if (!promises.has(key)) promises.set(key,new Map())\n        const active = promises.get(key)\n        if (complete || cancel) {\n          if (time == null || orders.length > 1) {\n            for (const item of active.values()) item.ambiguous = true\n            continue\n          }\n          if (active.get(order)?.time != null) active.delete(order)\n          if (!order) for (const item of active.values()) item.ambiguous = true\n          else if (active.has('')) active.get('').ambiguous = true\n        } else {\n          active.set(order,{record,time,topic,ambiguous:time==null || orders.length>1})\n        }\n      }\n    }\n  }\n  const outstanding = new Map()\n  for (const active of promises.values()) {\n    for (const item of active.values()) {\n      if (!outstanding.has(item.record)) outstanding.set(item.record,[])\n      outstanding.get(item.record).push(item)\n    }\n  }\n  let carried\n  let checkedSessions = 0\n  for (const { key: sessionKey, shop, messages } of sessions) {\n    checkedSessions++\n    const first = messages[0].record\n    const label = `${first.shop?.trim() || '未归属店铺'} · 会话 ${checkedSessions} · ${first.time || '无时间'}`\n    const rules = rulesByShop[JSON.stringify(shop)] ?? defaults\n    const names = new Set(messages.filter(m=>m.role==='staff').map(m=>m.record.sender.trim()))\n    function stats(name) {\n      const id = JSON.stringify([shop,name])\n      if (!performance.has(id)) performance.set(id,{shop,name,sessions:0,replies:0,seconds:0,checks:0,late:0,weights:rules.weights,penalties:rules.penalties})\n      return performance.get(id)\n    }\n    if (messages.some(m => m.role==='unknown')) names.add(null)\n    for (const name of names) stats(name).sessions++\n    const triggered = new Set()\n    function flag(category, reason, owner, evidence, related, eligible=true, topic='') {\n      const messageKeys = [evidence, related].filter(Boolean).map(record =>\n        record.signature)\n      const identity = JSON.stringify([category,owner,category==='承诺待跟进' ? [messageKeys[0],topic] : null])\n      if (triggered.has(identity)) return\n      triggered.add(identity)\n      const scorable = Boolean(owner && eligible && dimensions.has(category))\n      const description = [label,owner || '未归属客服',category,evidence.time || '无时间',reason]\n      if (!scorable) description.push('仅供核对，不扣分')\n      if (!locations.has(evidence)) locations.set(evidence,[])\n      const finding = { category, issue: description.join(' · '), shop, sessionKey, agent:owner, messageKeys, scorable, topic }\n      locations.get(evidence).push(finding)\n      findings.push(finding)\n    }\n\n    let pending = carried\n    carried = undefined\n    let responded = pending?.followUp ?? false\n    let uncertain\n    function checkReply(reply) {\n      if (reply?.role === 'unknown' || pending.time == null || reply?.time == null) {\n        uncertain = pending.record\n      } else {\n        const seconds = workingSeconds(pending.time,reply.time,rules)\n        if (seconds === 0 && workingSeconds(pending.time,reply.time+1,rules) === 0) {\n          pending = undefined\n          return\n        }\n        const owner = reply.record.sender.trim()\n        const row = stats(owner)\n        row.checks++\n        if (!responded) { row.replies++; row.seconds+=seconds }\n        if (seconds >= (responded ? rules.next : rules.first)*60) {\n          row.late++\n          flag('回复超时或未回复', '观察到客服回复间隔 '+Math.floor(seconds/60)+' 分钟，需要核对值班时段。',owner,reply.record,pending.record)\n        }\n        responded=true\n      }\n      pending = undefined\n    }\n    const sensitiveOwners = new Map()\n    const questions = new Map()\n    const unresolved = []\n    for (const { record, time, role: sender } of messages) {\n      const text = String(record.content ?? '')\n      const direct = directSpeech(text)\n      if (sender === 'customer') {\n        if (REPEATED.test(direct)) {\n          const topic = subject(direct)\n          const prior = questions.get(topic)\n          questions.set(topic,{count:(prior?.count ?? 0)+1,first:prior?.first ?? record,last:record})\n        }\n        if (!pending && ACTIONABLE.test(text)) pending = { time,record,followUp:responded }\n      }\n      if (sender === 'staff') {\n        if (pending) checkReply({ role: sender, time, record })\n        if (RESOLVED.test(direct)) { questions.delete(subject(direct)) }\n        if (outstanding.has(record)) unresolved.push(...outstanding.get(record))\n        if (/别烦|爱买不买|自己看去|管不了|关我什么事/.test(direct)) flag('服务态度','出现疑似不耐烦或推诿表达，请核对语境。',record.sender.trim(),record)\n        if (/私下转账|私下交易|加我微信|扫码付款/.test(direct)) flag('交易风险','发现站外联系或付款表达，请核对交易渠道。',record.sender.trim(),record)\n        if (/^(嗯|哦|行|知道了)[。！!]*$/.test(direct)) flag('服务规范','发现简短应答，请检查是否充分说明处理方式。',record.sender.trim(),record)\n      }\n      if (sender === 'unknown' && pending) checkReply({ role: sender, time, record })\n      if (sender==='customer') {\n        if (/退款|退货|换货|补发|售后/.test(text) && /被拒|投诉|拖延|迟迟|没收到|未到账|不给|一直没|失败/.test(text)) flag('售后服务','售后异常线索，需核对处理结果。',null,record)\n        if (/投诉|差评|举报|太生气/.test(direct)) flag('客户情绪','客户提及投诉或负面评价，请核对原因。',null,record)\n        if (/服务很好|非常满意|给你好评/.test(direct)) flag('优秀服务','客户明确表达认可，供复核。',null,record)\n      }\n      if (sender==='staff' && /主动联系|已经帮您跟进/.test(direct)) flag('优秀服务','发现主动跟进表达。',record.sender.trim(),record)\n      if (sender && matchesWord(text)) {\n        const owner = sender==='staff' && matchesWord(direct) ? record.sender.trim() : null\n        if (!sensitiveOwners.has(owner)) sensitiveOwners.set(owner,record)\n      }\n    }\n    const next = sessions[checkedSessions]\n    if (pending?.time != null && next?.shop === shop && next.messages[0].record.consumerId === first.consumerId) {\n      carried = pending\n      pending = undefined\n    }\n    if (pending && pending.time != null) flag('回复超时或未回复',\n      (workingSeconds(pending.time,lastTime.get(shop),rules)>=rules.unanswered*60?'长时间未回复。':'')+'选中范围内未找到后续客服回复，可能缺少后续记录。',null,pending.record)\n    else if (uncertain || pending) flag('回复超时或未回复', '后续消息的发送方或时间无法确认，需人工核对回复情况。',null,uncertain ?? pending.record)\n    for (const item of questions.values()) {\n      if (item.count >= rules.repeat) flag('反复追问未解决','发现 '+item.count+' 条同主题追问，需核对是否解决。',null,item.last,item.first)\n    }\n    for (const item of unresolved) {\n      const elapsed = lastTime.get(shop)-item.time\n      const status = item.ambiguous || !(elapsed>0) ? '证据不足' :\n        elapsed >= rules.promise*3600000 ? '超过跟进时限，需核验' : '未到期'\n      flag('承诺待跟进',item.topic+'承诺：'+status+'。选中范围未匹配明确完成记录。',\n        item.ambiguous ? null : item.record.sender.trim(),item.record,null,status.startsWith(\"超过\"),item.topic)\n    }\n    for (const [owner,record] of sensitiveOwners) flag('敏感词命中', '会话正文命中本机敏感词表。',owner,record)\n  }\n  records.forEach((record,index) => {\n    const linked = locations.get(record)\n    if (linked) for (const finding of linked) finding.recordIndex = index\n  })\n  const staff = Array.from(performance.values(),row=>({...row,\n    average:row.replies ? Math.round(row.seconds/row.replies) : null,\n    rate:row.checks ? Math.round(row.late*1000/row.checks)/10 : null}))\n  return { findings, checkedSessions, staff, coverage: sessions.map(({ key, shop }) => ({ key, shop })) }\n}\n\nfunction runQuality({records,names,words}){\n const job=scanOfflineQuality(records,new Set(records),{gapMinutes:30,words,staffNames:names})\n return {findings:job.findings,staff:job.staff,checkedSessions:job.checkedSessions,background:true}\n}\nif(typeof self!=='undefined'){\n self.onmessage=e=>self.postMessage(runQuality(e.data))\n}else{\n const {parentPort}=require('worker_threads')\n parentPort.once('message',input=>parentPort.postMessage(runQuality(input)))\n}\r\n"
+const workerCode="const defaults={\n  \"first\": 3,\n  \"next\": 5,\n  \"unanswered\": 30,\n  \"repeat\": 2,\n  \"promise\": 24,\n  \"start\": \"00:00\",\n  \"end\": \"00:00\",\n  \"names\": [],\n  \"weights\": [\n    25,\n    20,\n    25,\n    15,\n    15\n  ],\n  \"penalties\": [\n    5,\n    5,\n    5,\n    5,\n    5\n  ]\n}\n\nconst dimensions = new Map([\n  ['回复超时或未回复',0],['服务态度',1],['反复追问未解决',2],['售后服务',2],\n  ['服务规范',3],['交易风险',3],['敏感词命中',3],['关键信息解释不清',3],\n  ['承诺待跟进',4],['承诺未兑现',4],\n])\n\nfunction scoreStaff(job, reviews, deductions = []) {\n  const staff = new Map(job.staff.map(row => [JSON.stringify([row.shop,row.name]),{...row,confirmed:0,deductions:[0,0,0,0,0]}]))\n  const seen = new Set()\n  const deducted = new Set()\n  job.findings.forEach((finding,index)=>{\n    const id = job.reviewIds[index]\n    if (seen.has(id) || finding.scorable === false) return\n    seen.add(id)\n    const review = reviews[id]\n    const row = staff.get(JSON.stringify([finding.shop,finding.agent]))\n    if (!row || review?.category === '优秀服务' || review?.decision !== 'confirmed' || finding.category === '优秀服务') return\n    row.confirmed++\n    const dim = dimensions.get(review.category)\n    if (dim === undefined || !row.name) return\n    const event = JSON.stringify([row.shop,row.name,dim,finding.messageKeys?.[0] ?? id])\n    if (deducted.has(event)) return\n    deducted.add(event)\n    deductions[index] = Math.min(row.weights[dim]-row.deductions[dim],row.penalties[dim])\n    row.deductions[dim] += deductions[index]\n  })\n  return Array.from(staff.values(),row=>({...row,score:row.name ? 100-row.deductions.reduce((a,b)=>a+b,0) : null}))\n}\n\n// Intersect each local shift with the waiting interval, including yesterday's overnight shift.\nfunction workingSeconds(from, to, rules) {\n  if (from == null || to == null || to < from) return null\n  if (rules.start === rules.end) return (to - from) / 1000\n  const [startHour,startMinute] = rules.start.split(':').map(Number)\n  const [endHour,endMinute] = rules.end.split(':').map(Number)\n  const overnight = rules.start > rules.end\n  const shift = new Date(from)\n  if (overnight) shift.setDate(shift.getDate()-1)\n  shift.setHours(startHour,startMinute,0,0)\n  let elapsed = 0\n  while (shift.getTime() < to) {\n    const end = new Date(shift)\n    if (overnight) end.setDate(end.getDate()+1)\n    end.setHours(endHour,endMinute,0,0)\n    elapsed += Math.max(0, Math.min(to,end.getTime()) - Math.max(from,shift.getTime()))\n    shift.setDate(shift.getDate()+1)\n  }\n  return elapsed / 1000\n}\n\nconst ACTIONABLE = /[？?]|请问|能否|怎么|什么时候|多久|还没|未收到|未处理|怎么办|能不能/u\nconst REPEATED = /什么时候|多久|还没|未收到|未处理|怎么还|再次问|催一下/u\nfunction subject(text) {\n  return text.match(/退款|退货|换货|补发|发货|联系|回复|反馈|解决|处理/u)?.[0] ?? ''\n}\n\nfunction directSpeech(text) {\n  if (!/[“「\"。，；！？,;!?\\n]|禁止|请勿|不要|不能|不允许|不会|无需|切勿|谨防|拒绝|不建议|并非|没有说|不再|请别/u.test(text)) return text\n  return text.replace(/“[^”]*”|「[^」]*」|\"[^\"]*\"/gu,'')\n    .split(/[，。；！？,;!?\\n]/u)\n    .filter(part => !/禁止|请勿|不要|不能|不允许|不会|无需|切勿|谨防|拒绝|不建议|并非|没有说|不再|请别/u.test(part))\n    .join(' ')\n}\n\nconst PROMISE = /(?:稍后|等一下|稍等|今天|明天|尽快|一个工作日内).{0,12}(?:回复|处理|反馈|联系|解决|补发|发货|退款|退货|换货)/u\nconst RESOLVED = /(?:已经|已|现已)(?:处理完成|处理好|回复|反馈|解决|发货|退款|补发|取消|修改)/u\n\nfunction role(record, staffNames) {\n  const sender = String(record.sender ?? '').trim()\n  if (!sender || record.type === '消息卡片' || /助手|系统|机器人|自动回复|智能客服|chatbot/iu.test(sender) || /系统|机器人|自动回复/u.test(record.type)) return ''\n  if (record.account && sender === record.account) return 'customer'\n  if (staffNames.has(sender)) return 'staff'\n  if (/^(?:客户|消费者|买家)(?:[\\s:：\\p{L}\\d_-]|$)/u.test(sender)) return 'customer'\n  if (/^(?:客服|售后|商家)(?:[\\s:：\\p{L}\\d_-]|$)/u.test(sender)) return 'staff'\n  // Exported buyer account identifies the customer but does not identify unnamed agents.\n  return 'unknown'\n}\n\nfunction messageTime(value) {\n  const text = String(value ?? '').trim()\n  const time = Date.parse(text)\n  if (Number.isFinite(time)) return time\n  const legacy = /^\\d{4}-\\d{1,2}-\\d{1,2}(?:\\s|$)/.test(text) ? Date.parse(text.replace(/-/g, '/')) : NaN\n  return Number.isFinite(legacy) ? legacy : null\n}\n\nfunction wordMatcher(words) {\n  const patterns = words.map((word) => word.toLowerCase().split('*').filter(Boolean)).filter((parts) => parts.length)\n  if (!patterns.length) return () => false\n  return (text) => {\n    const lower = text.toLowerCase()\n    return patterns.some((parts) => {\n      let offset = 0\n      for (const part of parts) {\n        const start = lower.indexOf(part, offset)\n        if (start === -1) return false\n        offset = start + part.length\n      }\n      return true\n    })\n  }\n}\n\nfunction buildSessions(records, gapMinutes, staffNames, configs) {\n  const groups = new Map()\n  const sessions = []\n  for (const record of records) {\n    const key = JSON.stringify([String(record.shop ?? '').trim(), record.consumerId])\n    if (!groups.has(key)) groups.set(key, [])\n    groups.get(key).push({ record, time: messageTime(record.time), role: role(record, configs.get(String(record.shop ?? \"\").trim()) ?? staffNames) })\n  }\n\n  for (const messages of groups.values()) {\n    messages.sort((a, b) => (a.time ?? -Infinity) - (b.time ?? -Infinity))\n    let current\n    let previous\n    for (const message of messages) {\n      if (!current || message.time === null || previous === null || message.time - previous > gapMinutes * 60000) {\n        current = []\n        sessions.push(current)\n      }\n      current.push(message)\n      previous = message.time\n    }\n  }\n  return sessions\n}\n\nfunction qualityCoverage(records, selected, { gapMinutes, signature, staffNames = [], configs }) {\n  return buildSessions(records, gapMinutes, new Set(staffNames), configs).flatMap((full) => {\n    const messages = full.filter(({ record }) => selected.has(record))\n    if (!messages.length) return []\n    const key = full[0].record.signature\n    return [{ key, shop: String(full[0].record.shop ?? '').trim(), messages }]\n  })\n}\n\n/** Apply deterministic rules to the local record snapshot and retain stable session anchors. */\nfunction scanOfflineQuality(records, selected, { gapMinutes, words, signature, staffNames = [], rulesByShop = {}, horizon = -Infinity }) {\n  const matchesWord = wordMatcher(words)\n  const findings = []\n  const locations = new Map()\n  const configs = new Map(Object.entries(rulesByShop).map(([shop,r])=>[JSON.parse(shop),new Set([...staffNames,...r.names])]))\n  const sessions = qualityCoverage(records, selected, { gapMinutes, signature, staffNames, configs })\n  const performance = new Map()\n  const lastTime = new Map()\n  let dependsOnTime=false\n  for (const session of sessions) {\n    const end = session.messages.at(-1).time\n    if (end != null) lastTime.set(session.shop,Math.max(horizon,lastTime.get(session.shop) ?? -Infinity,end))\n  }\n  // Keep promises distinct by shop, buyer, operation and explicit order.\n  const promises = new Map()\n  for (const {shop,messages} of sessions) {\n    for (const {record,time,role:sender} of messages) {\n      const text = String(record.content ?? '')\n      if (!/稍|等|今天|明天|尽快|工作日|已|不用|取消|无需|不需要/u.test(text)) continue\n      const orders = [...text.matchAll(/(?:订单号|单号)[：:\\s]*([A-Za-z0-9_-]+)/gu)].map(m=>m[1])\n      for (const clause of text.split(/[，。；,;\\n]/u)) {\n        const direct = directSpeech(clause)\n        const cancel = sender==='customer' && /不用|取消|无需|不需要/u.test(clause)\n        const complete = sender==='staff' && RESOLVED.test(direct)\n        const promise = sender==='staff' && PROMISE.test(direct)\n        if (!cancel && !complete && !promise) continue\n        const topic = subject(cancel ? clause : (complete ? direct.match(RESOLVED)[0] : direct.match(PROMISE)[0]))\n        if (!topic) continue\n        const key = JSON.stringify([shop,record.consumerId,topic])\n        const order = orders.length === 1 ? orders[0] : ''\n        if (!promises.has(key)) promises.set(key,new Map())\n        const active = promises.get(key)\n        if (complete || cancel) {\n          if (time == null || orders.length > 1) {\n            for (const item of active.values()) item.ambiguous = true\n            continue\n          }\n          if (active.get(order)?.time != null) active.delete(order)\n          if (!order) for (const item of active.values()) item.ambiguous = true\n          else if (active.has('')) active.get('').ambiguous = true\n        } else {\n          active.set(order,{record,time,topic,ambiguous:time==null || orders.length>1})\n        }\n      }\n    }\n  }\n  const outstanding = new Map()\n  for (const active of promises.values()) {\n    for (const item of active.values()) {\n      if (!outstanding.has(item.record)) outstanding.set(item.record,[])\n      outstanding.get(item.record).push(item)\n    }\n  }\n  let carried\n  let checkedSessions = 0\n  for (const { key: sessionKey, shop, messages } of sessions) {\n    checkedSessions++\n    const first = messages[0].record\n    const label = `${first.shop?.trim() || '未归属店铺'} · 会话 ${checkedSessions} · ${first.time || '无时间'}`\n    const rules = rulesByShop[JSON.stringify(shop)] ?? defaults\n    const names = new Set(messages.filter(m=>m.role==='staff').map(m=>m.record.sender.trim()))\n    function stats(name) {\n      const id = JSON.stringify([shop,name])\n      if (!performance.has(id)) performance.set(id,{shop,name,sessions:0,replies:0,seconds:0,checks:0,late:0,weights:rules.weights,penalties:rules.penalties})\n      return performance.get(id)\n    }\n    if (messages.some(m => m.role==='unknown')) names.add(null)\n    for (const name of names) stats(name).sessions++\n    const triggered = new Set()\n    function flag(category, reason, owner, evidence, related, eligible=true, topic='') {\n      const messageKeys = [evidence, related].filter(Boolean).map(record =>\n        record.signature)\n      const identity = JSON.stringify([category,owner,category==='承诺待跟进' ? [messageKeys[0],topic] : null])\n      if (triggered.has(identity)) return\n      triggered.add(identity)\n      const scorable = Boolean(owner && eligible && dimensions.has(category))\n      const description = [label,owner || '未归属客服',category,evidence.time || '无时间',reason]\n      if (!scorable) description.push('仅供核对，不扣分')\n      if (!locations.has(evidence)) locations.set(evidence,[])\n      const finding = { category, issue: description.join(' · '), shop, sessionKey, agent:owner, messageKeys, scorable, topic }\n      locations.get(evidence).push(finding)\n      findings.push(finding)\n    }\n\n    let pending = carried\n    carried = undefined\n    let responded = pending?.followUp ?? false\n    let uncertain\n    function checkReply(reply) {\n      if (reply?.role === 'unknown' || pending.time == null || reply?.time == null) {\n        uncertain = pending.record\n      } else {\n        const seconds = workingSeconds(pending.time,reply.time,rules)\n        if (seconds === 0 && workingSeconds(pending.time,reply.time+1,rules) === 0) {\n          pending = undefined\n          return\n        }\n        const owner = reply.record.sender.trim()\n        const row = stats(owner)\n        row.checks++\n        if (!responded) { row.replies++; row.seconds+=seconds }\n        if (seconds >= (responded ? rules.next : rules.first)*60) {\n          row.late++\n          flag('回复超时或未回复', '观察到客服回复间隔 '+Math.floor(seconds/60)+' 分钟，需要核对值班时段。',owner,reply.record,pending.record)\n        }\n        responded=true\n      }\n      pending = undefined\n    }\n    const sensitiveOwners = new Map()\n    const questions = new Map()\n    const unresolved = []\n    for (const { record, time, role: sender } of messages) {\n      const text = String(record.content ?? '')\n      const direct = directSpeech(text)\n      if (sender === 'customer') {\n        if (REPEATED.test(direct)) {\n          const topic = subject(direct)\n          const prior = questions.get(topic)\n          questions.set(topic,{count:(prior?.count ?? 0)+1,first:prior?.first ?? record,last:record})\n        }\n        if (!pending && ACTIONABLE.test(text)) pending = { time,record,followUp:responded }\n      }\n      if (sender === 'staff') {\n        if (pending) checkReply({ role: sender, time, record })\n        if (RESOLVED.test(direct)) { questions.delete(subject(direct)) }\n        if (outstanding.has(record)) unresolved.push(...outstanding.get(record))\n        if (/别烦|爱买不买|自己看去|管不了|关我什么事/.test(direct)) flag('服务态度','出现疑似不耐烦或推诿表达，请核对语境。',record.sender.trim(),record)\n        if (/私下转账|私下交易|加我微信|扫码付款/.test(direct)) flag('交易风险','发现站外联系或付款表达，请核对交易渠道。',record.sender.trim(),record)\n        if (/^(嗯|哦|行|知道了)[。！!]*$/.test(direct)) flag('服务规范','发现简短应答，请检查是否充分说明处理方式。',record.sender.trim(),record)\n      }\n      if (sender === 'unknown' && pending) checkReply({ role: sender, time, record })\n      if (sender==='customer') {\n        if (/退款|退货|换货|补发|售后/.test(text) && /被拒|投诉|拖延|迟迟|没收到|未到账|不给|一直没|失败/.test(text)) flag('售后服务','售后异常线索，需核对处理结果。',null,record)\n        if (/投诉|差评|举报|太生气/.test(direct)) flag('客户情绪','客户提及投诉或负面评价，请核对原因。',null,record)\n        if (/服务很好|非常满意|给你好评/.test(direct)) flag('优秀服务','客户明确表达认可，供复核。',null,record)\n      }\n      if (sender==='staff' && /主动联系|已经帮您跟进/.test(direct)) flag('优秀服务','发现主动跟进表达。',record.sender.trim(),record)\n      if (sender && matchesWord(text)) {\n        const owner = sender==='staff' && matchesWord(direct) ? record.sender.trim() : null\n        if (!sensitiveOwners.has(owner)) sensitiveOwners.set(owner,record)\n      }\n    }\n    const next = sessions[checkedSessions]\n    if (pending?.time != null && next?.shop === shop && next.messages[0].record.consumerId === first.consumerId) {\n      carried = pending\n      pending = undefined\n    }\n    if (pending && pending.time != null || unresolved.length) dependsOnTime=true\n    if (pending && pending.time != null) flag('回复超时或未回复',\n      (workingSeconds(pending.time,lastTime.get(shop),rules)>=rules.unanswered*60?'长时间未回复。':'')+'选中范围内未找到后续客服回复，可能缺少后续记录。',null,pending.record)\n    else if (uncertain || pending) flag('回复超时或未回复', '后续消息的发送方或时间无法确认，需人工核对回复情况。',null,uncertain ?? pending.record)\n    for (const item of questions.values()) {\n      if (item.count >= rules.repeat) flag('反复追问未解决','发现 '+item.count+' 条同主题追问，需核对是否解决。',null,item.last,item.first)\n    }\n    for (const item of unresolved) {\n      const elapsed = lastTime.get(shop)-item.time\n      const status = item.ambiguous || !(elapsed>0) ? '证据不足' :\n        elapsed >= rules.promise*3600000 ? '超过跟进时限，需核验' : '未到期'\n      flag('承诺待跟进',item.topic+'承诺：'+status+'。选中范围未匹配明确完成记录。',\n        item.ambiguous ? null : item.record.sender.trim(),item.record,null,status.startsWith(\"超过\"),item.topic)\n    }\n    for (const [owner,record] of sensitiveOwners) flag('敏感词命中', '会话正文命中本机敏感词表。',owner,record)\n  }\n  records.forEach((record,index) => {\n    const linked = locations.get(record)\n    if (linked) for (const finding of linked) finding.recordIndex = index\n  })\n  const staff = Array.from(performance.values(),row=>({...row,\n    average:row.replies ? Math.round(row.seconds/row.replies) : null,\n    rate:row.checks ? Math.round(row.late*1000/row.checks)/10 : null}))\n  return { findings, checkedSessions, staff, dependsOnTime, coverage: sessions.map(({ key, shop }) => ({ key, shop })) }\n}\n\r\n\nfunction runQuality({records,names,words,horizon}){\n const job=scanOfflineQuality(records,new Set(records),{gapMinutes:30,words,staffNames:names,horizon})\n return {findings:job.findings,staff:job.staff,checkedSessions:job.checkedSessions,dependsOnTime:job.dependsOnTime,background:true}\n}\nif(typeof self!=='undefined'){\n self.onmessage=e=>self.postMessage(runQuality(e.data))\n}else{\n const {parentPort}=require('worker_threads')\n parentPort.once('message',input=>parentPort.postMessage(runQuality(input)))\n}\r\n\r\n"
